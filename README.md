@@ -181,6 +181,7 @@ dsh plugin --profile desktop add "link:D:/AgentWorkPlace/DSH/dsh-manage-api"
 
 ## 变更记录
 
+- **0.13.1** —— 修层级泄漏：面板顶栏会盖住别的插件的弹窗。`.ma-head` 原本 `z-index:30`，而面板外层没有层叠上下文，于是这个 30 会逃出面板去和宿主弹窗（如 `dsh-plugin-mobile-gateway` 的「移动设备」设置窗，z-index 20）比大小；加上 `.ma-head` 带不透明底色，表现就是打开别的插件后，ManageAPI 的顶栏和页签**压在对方弹窗上半部分**，像两个界面打架。现在给 `.ma-root` 加 `isolation:isolate`（面板自成层叠上下文，内部 z-index 只在本面板内生效），`.ma-head` 降到 `z-index:10`（仍高于面板内内容，吸顶实测正常）。顺手核对：通知面板 `z-index:60`、忽略模型弹窗 `z-index:60` 都在面板内部比较，不受影响。
 - **0.13.0** —— 顶栏对齐网页端。右侧按网页端顺序补齐：**文档**（打开 daemon 自带的 `#help`，不另写一份帮助）→ **通知**（铃铛 + 未读红点 + 下拉面板 + 全部已读）→ 刷新 → 自动刷新 → **¥ CNY / $ USD** → **N 条供给可路由** → **网关运行中/已关闭** → 守护进程状态点。通知规则与网页端 `buildNotifications()` 同源：① 余额偏低（阈值取 `settings.balanceWarnUsd`，人民币站按汇率折算后比，0 = 关闭）；② 站点异常（`degraded`/`unstable`/`stale` 按站聚合，避免同站刷屏）；③ 最近路由事件（全部失败 / 自动切换）。已读状态按 id 存 `localStorage`（`dsh-manage-api:notify-read:v1`，只留最近 300 条），与网页端一样不落服务端。样式全部复用主题里已有的 `.notify-*` / `.top-btn` / `.badge`，没有新写视觉。窄屏顶栏允许换行（900px 实测仍单行）。自检 136 → 140 项。
 
 - **0.12.3** —— 总金额口径与网页端对齐。概览「总金额」原先由前端把所有 `provider.quotaRemaining` 相加（¥175.34），而网页端用的是 `/api/monitor` 里后端算好的 `balanceSeries` 末点 `total`（¥172.24）。差的 ¥3.10 不是汇率也不是舍入：5 个人民币站的余额停在 10-22（令牌失效，采集全失败），前端求和把 13 天前的旧值当成了当前余额。现在改用 `balanceSeries` 末点（数据本来就在概览已拉的 `/monitor` 里，不多一次请求），副标题标注覆盖数「≈ $25.84（9/16 个站，按汇率折算）」，没采集记录的站不计入。同时母仓 `core/providers.js` 修了一个 TDZ：`lastError` 声明在 `if (adminToken)` 块之后，块内 `catch` 先赋值 → 抛 `Cannot access 'lastError' before initialization`，把「管理令牌已失效（401）」降级成 JS 报错，导致带令牌但失效的站余额永远刷不出来（见 ManageAPI 仓同名改动）。

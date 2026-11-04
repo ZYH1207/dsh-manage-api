@@ -1175,6 +1175,12 @@ try {
     fail('通知已读持久化', '未找到 localStorage key')
   }
 
+  if (/\.ma-root\{isolation:isolate\}/.test(clientSource) && /z-index:10/.test(clientSource)) {
+    ok('面板自成层叠上下文', 'isolation:isolate + .ma-head 降到 z-index:10，不再盖住宿主弹窗')
+  } else {
+    fail('层叠上下文', '缺 isolation:isolate 或 .ma-head z-index 仍偏高（会盖住别的插件弹窗）')
+  }
+
   // 定义本身也算一次匹配，所以按"调用点数量"判断：只允许那 1 处 function 声明
   if ((clientSource.match(/statusPill\(/g) || []).length <= 1) {
     ok('顶栏不再渲染状态 pill', '守护进程状态改为带 title 的圆点，位置与网页端一致')
