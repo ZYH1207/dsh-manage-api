@@ -1683,14 +1683,15 @@ try {
   if (chipSourceOk) ok('分组胶囊读聚合结果（组名 + 数值倍率 + 配色），不会退化成「未分组」')
   else fail('分组胶囊数据源', '仍读 view.groups，或聚合结果缺 label / ratio')
 
-  // 令牌格在 3 格布局里被挤成半个字（真实 GUI 里「更换」只剩「更」）：放宽第 3 格并允许格内换行。
+  // 令牌格在 3 格布局里被挤成半个字（真实 GUI 里「更换」只剩「更」）：badge 与按钮分两行，
+  // 顺序名次也从 views 里带上（拖动手柄上要显示 1/2/3…）。
   const bundleSrc = await readFile(join(root, 'lib/client.js'), 'utf8')
-  const tileCssOk =
-    /\.ma-root \.prov-tiles--3\{grid-template-columns:1\.18fr 0\.8fr 1fr!important\}/.test(bundleSrc) &&
-    /\.ma-root \.prov-tiles--3 b\{flex-wrap:wrap/.test(bundleSrc) &&
-    /\.ma-root \.prov-tiles--3 b > span,\.ma-root \.prov-tiles--3 b > button\{white-space:nowrap\}/.test(bundleSrc)
-  if (tileCssOk) ok('令牌格「更换 / 填写」不再被裁成半个字 — 第 3 格放宽 + 允许换行')
-  else fail('令牌格裁字', '缺 prov-tiles--3 的列宽 / 换行 / nowrap 覆盖')
+  const tokenTileOk =
+    /h\('b', null, tokenNode\),\s*h\('button', \{/.test(monitorSrc) &&
+    /rank: index \+ 1/.test(monitorSrc) &&
+    /\.ma-root \.prov-tiles--3\{grid-template-columns:1\.18fr 0\.8fr 1fr!important\}/.test(bundleSrc)
+  if (tokenTileOk) ok('令牌格「更换 / 填写」不再被裁成半个字 — badge 与按钮分两行，手柄带名次')
+  else fail('令牌格裁字', '缺 badge/按钮分行、rank 或 prov-tiles--3 列宽覆盖')
 
 } catch (err) {
   fail('站点卡与网页端对齐', String(err && err.message ? err.message : err))
