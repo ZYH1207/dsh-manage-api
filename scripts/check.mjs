@@ -320,6 +320,38 @@ try {
   fail('state 脱敏', String(err && err.stack ? err.stack : err).slice(0, 800))
 }
 
+console.log('\n[2d2] 面板 payload 瘦身（routing[].candidates 不下发）')
+try {
+  const { trimPanelState } = await import(pathToFileURL(join(root, 'lib', 'routes.js')).href)
+  const big = { rank: 1, offerId: 'o1', providerName: '秋', effective: 0.36, quality: 0.98 }
+  const rows = [
+    { id: 'g1', model: 'm', outcome: 'ok', attempts: 1, usage: { prompt: 10 }, candidates: [big, big, big] },
+    { id: 'g2', model: 'm', outcome: 'failed', attempts: 2, usage: { prompt: 5 }, candidates: [big] },
+    { id: 'g3', model: 'm', outcome: 'ok', attempts: 1, usage: { prompt: 7 }, candidates: [] },
+  ]
+  const trimmed = trimPanelState({ routing: rows, scores: { o1: { routable: true } }, providers: [{ id: 'p1' }] })
+  const noCandidates = trimmed.state.routing.every((row) => row.candidates === undefined)
+  // 路由表格要的是这些字段，一个都不能丢
+  const keptFields = trimmed.state.routing.every((row) => row.id && row.outcome !== undefined && row.attempts !== undefined && row.usage)
+  const othersKept = trimmed.state.scores.o1.routable === true && trimmed.state.providers[0].id === 'p1'
+  if (trimmed.stripped === 3 && noCandidates && keptFields && othersKept) {
+    ok('路由事件摘掉 candidates（空数组也摘），id/outcome/attempts/usage 与其兄弟字段保留')
+  } else {
+    fail('面板 payload 瘦身', JSON.stringify({ stripped: trimmed.stripped, routing: trimmed.state.routing }).slice(0, 400))
+  }
+  // 老 daemon 的 routing 行没有 candidates 时不该报错，也不该凭空造字段
+  const plain = trimPanelState({ routing: [{ id: 'g1', outcome: 'ok' }] })
+  if (plain.stripped === 0 && plain.state.routing[0].id === 'g1') ok('没有 candidates 的事件原样返回')
+  else fail('面板 payload 瘦身（无 candidates）', JSON.stringify(plain).slice(0, 300))
+  // state 结构异常（没 routing / 不是对象）时直通，不能抛
+  const pass = trimPanelState(null)
+  const pass2 = trimPanelState({ providers: [] })
+  if (pass.stripped === 0 && pass.state === null && pass2.stripped === 0) ok('异常 state 直通（不抛异常）')
+  else fail('面板 payload 瘦身（异常 state）', JSON.stringify({ pass, pass2 }).slice(0, 300))
+} catch (err) {
+  fail('面板 payload 瘦身', String(err && err.stack ? err.stack : err).slice(0, 800))
+}
+
 console.log('\n[2e] 自动 DSH：新建独占 provider 分组 + 追加幂等 + 设默认模型（假 configEditor）')
 try {
   const { createDshModel, DSH_PROVIDER } = await import(pathToFileURL(join(root, 'lib', 'dsh-models.js')).href)
@@ -1146,6 +1178,17 @@ try {
     ok('Promise 回调不再直接收尾 busy', '收尾前比对 epoch，过期响应直接丢弃')
   } else {
     fail('Promise 回调收尾', '仍存在无 guard 的 setBusy(false)')
+  }
+
+  // 面板切到后台时不该继续 15 秒拉一次 state（一次约 190KB）
+  if (
+    /function visible\(\) \{[\s\S]{0,160}visibilityState !== 'hidden'/.test(clientSource) &&
+    /if \(!alive \|\| !visible\(\)\) return/.test(clientSource) &&
+    /addEventListener\('visibilitychange', onVisible\)/.test(clientSource)
+  ) {
+    ok('后台不再轮询 — 隐藏时跳过定时刷新，回到可见立刻补一次')
+  } else {
+    fail('后台不再轮询', '定时器没检查 document.visibilityState')
   }
 } catch (err) {
   fail('前端数据层不变量', String(err && err.message ? err.message : err))
