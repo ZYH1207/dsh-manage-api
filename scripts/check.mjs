@@ -1588,6 +1588,35 @@ try {
   if (dragOk) ok('拖动排序：按住手柄拖卡片，放下时 POST /api/providers/reorder（↑↓ 只留作键盘替代）')
   else fail('拖动排序', '缺 prov-pri / startDrag / dropOn / reorder 或放置线 class')
 
+  // 跨页与手感：网页端靠 .drop-zone + body.prov-dragging + 靠边自动滚动，分页时别的页卡片不在 DOM 里
+  const zoneOk =
+    /'放到上一页'/.test(monitorSrc) && /'放到下一页'/.test(monitorSrc) &&
+    /className: 'drop-zone' \+ \(zone === dir \? ' active' : ''\)/.test(monitorSrc) &&
+    /function monitorScrollerOf\(/.test(monitorSrc) &&
+    /var edge = 72/.test(monitorSrc) && /scrollTop \+= 18/.test(monitorSrc) &&
+    /function dropOnZone\(dir\)/.test(monitorSrc) &&
+    /\? Math\.max\(0, \(pageNow - 1\) \* MONITOR_PAGE_SIZE - 1\)/.test(monitorSrc) &&
+    /: Math\.min\(order\.length, pageNow \* MONITOR_PAGE_SIZE\)/.test(monitorSrc)
+  if (zoneOk) ok('跨页落点「放到上一页 / 下一页」+ 靠边自动滚动（边缘 72px、每次 18px）')
+  else fail('跨页拖拽', '缺 drop-zone 文案 / active 高亮 / monitorScrollerOf / 边缘滚动 / dropOnZone 落点公式')
+
+  // vendor-theme 把网页端的 body.prov-dragging 改写成 .ma-root.prov-dragging，
+  // 类挂错节点落点就永远 display:none —— 踩过。
+  const hostOk =
+    /host\.classList\.add\('prov-dragging'\)/.test(monitorSrc) &&
+    /anchor\.closest\('\.ma-root'\)/.test(monitorSrc) &&
+    /doc\.addEventListener\('dragover', onDocDragOver, true\)/.test(monitorSrc)
+  if (hostOk) ok('拖动状态挂在面板根（.ma-root.prov-dragging），dragover 挂 document 才「拖到哪儿都滚」')
+  else fail('拖动状态宿主', '没挂到 .ma-root 或缺 document 级 dragover')
+
+  // 落位后要翻到落位所在页并说清楚落到第几位（网页版 persistOrder 同款），否则跨页拖像没生效
+  const persistOk =
+    /setPage\(Math\.floor\(pos \/ MONITOR_PAGE_SIZE\) \+ 1\)/.test(monitorSrc) &&
+    /已移到第 ' \+ \(pos \+ 1\) \+ ' 位/.test(monitorSrc) &&
+    /setPage\(Math\.floor\(target \/ MONITOR_PAGE_SIZE\) \+ 1\)/.test(monitorSrc)
+  if (persistOk) ok('落位后自动翻到那一页并提示「已移到第 N 位」')
+  else fail('落位提示', '缺 setPage(落位页) 或「已移到第 N 位」文案')
+
   // 弹窗：单例、Esc 可关、语义化
   const modalOk =
     /function MonitorSiteModal\(/.test(monitorSrc) &&

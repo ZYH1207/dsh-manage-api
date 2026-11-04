@@ -1306,6 +1306,32 @@ function monitorGroupStatsOf(offers, providerId) {
   return out
 }
 
+// ── 拖拽辅助（照网页版：边缘 72px、每次滚 18px）─────────────────────
+/** 找最近的可滚动祖先：面板里列表在 .content 里滚，设置页那种不滚的返回 null。 */
+function monitorScrollerOf(node) {
+  var el = node && node.parentElement
+  var doc = currentDoc()
+  while (el) {
+    var style = null
+    try { style = window.getComputedStyle(el) } catch (e) { style = null }
+    var oy = style ? style.overflowY : ''
+    if ((oy === 'auto' || oy === 'scroll') && el.scrollHeight > el.clientHeight + 4) return el
+    if (!el.parentElement && doc && doc.scrollingElement) return doc.scrollingElement
+    el = el.parentElement
+  }
+  return doc && doc.scrollingElement ? doc.scrollingElement : null
+}
+
+/** 拖动到滚动容器上下沿时自己滚——不滚的话第二页的卡片永远拖不到第一页。 */
+function monitorAutoScroll(event) {
+  var scroller = monitorScrollerOf(event && event.currentTarget)
+  if (!scroller) return
+  var box = scroller.getBoundingClientRect()
+  var edge = 72
+  if (event.clientY < box.top + edge) scroller.scrollTop -= 18
+  else if (event.clientY > box.bottom - edge) scroller.scrollTop += 18
+}
+
 // ── 站点弹窗（照网页版 #prov-modal：卡片只留摘要，细活都进这个弹窗）────
 var MONITOR_MODAL_TITLES = {
   keys: '密钥', rates: '分组倍率', usage: '用量核对',
@@ -1679,6 +1705,8 @@ function monitorSiteCard(view, ctx) {
       if (!ctx.drag || !ctx.drag.id || ctx.drag.id === id) return
       event.preventDefault()
       if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
+      // 拖到滚动容器上下沿时自己滚：浏览器原生自动滚动不认页签里的滚动盒
+      if (ctx.autoScroll) ctx.autoScroll(event)
       var rect = event.currentTarget.getBoundingClientRect()
       var after = event.clientY > rect.top + rect.height / 2
       if (ctx.drag.over !== id || ctx.drag.after !== after) ctx.hoverDrag(id, after)
@@ -1918,10 +1946,39 @@ function MonitorView(props) {
   var modalPair = React.useState(null)
   var modal = modalPair[0]
   var setModal = modalPair[1]
-  // 拖拽排序：{ id, over, after }
+  // 拖拽排序：{ id, over, after }；zone 记录跨页落点（prev / next）的高亮
   var dragPair = React.useState({ id: '', over: '', after: false })
   var drag = dragPair[0]
   var setDrag = dragPair[1]
+  var zonePair = React.useState('')
+  var zone = zonePair[0]
+  var setZone = zonePair[1]
+
+  // 拖动期间挂 prov-dragging：主题里那条规则是 `.ma-root.prov-dragging .drop-zone`
+  // （vendor-theme 把网页端的 `body.prov-dragging` 改写成 `.ma-root`），所以类要挂在面板根上。
+  React.useEffect(function () {
+    var doc = currentDoc()
+    if (!doc) return undefined
+    var host = null
+    try {
+      var anchor = doc.querySelector('.ma-root .sites-section')
+      host = anchor ? anchor.closest('.ma-root') : null
+    } catch (e) { host = null }
+    if (!host) return undefined
+    if (drag.id) host.classList.add('prov-dragging')
+    else host.classList.remove('prov-dragging')
+    // 贴着上下沿就自己滚：挂在 document 上才和网页版一样「拖到哪儿都滚」，
+    // 只挂卡片的话两张卡之间的空隙拖过去就停住了。
+    function onDocDragOver(event) { monitorAutoScroll(event) }
+    if (drag.id) doc.addEventListener('dragover', onDocDragOver, true)
+    else doc.removeEventListener('dragover', onDocDragOver, true)
+    return function () {
+      try {
+        host.classList.remove('prov-dragging')
+        doc.removeEventListener('dragover', onDocDragOver, true)
+      } catch (e) { /* 卸载后节点可能已 detach */ }
+    }
+  }, [drag.id])
   var groupPair = React.useState({})
   var groupOpen = groupPair[0]
   var setGroupOpen = groupPair[1]
@@ -2042,6 +2099,30 @@ function MonitorView(props) {
     })
   }
 
+  /** 跨页落点（网页版 .drop-zone）：拖到列表上沿/下沿的「放到上一页 / 下一页」。 */
+  function dropOnZone(dir) {
+    var source = drag.id
+    var pageNow = safePage
+    setZone('')
+    endDrag()
+    if (!source) return
+    var totalPages = Math.max(1, Math.ceil(providers.length / MONITOR_PAGE_SIZE))
+    if (dir === 'prev' && pageNow <= 1) { notify('已经是第一页了，没有上一页可以放'); return }
+    if (dir === 'next' && pageNow >= totalPages) { notify('已经是最后一页了，没有下一页可以放'); return }
+    var order = providers.map(function (p) { return p.id }).filter(function (pid) { return pid !== source })
+    var target = dir === 'prev'
+      ? Math.max(0, (pageNow - 1) * MONITOR_PAGE_SIZE - 1)
+      : Math.min(order.length, pageNow * MONITOR_PAGE_SIZE)
+    order.splice(target, 0, source)
+    var src = null
+    for (var i = 0; i < providers.length; i += 1) if (providers[i].id === source) src = providers[i]
+    var name = (src && src.name) || source
+    setPage(Math.floor(target / MONITOR_PAGE_SIZE) + 1)
+    run('order:' + source, '「' + name + '」已移到第 ' + (target + 1) + ' 位', function () {
+      return writeOp('POST', '/api/providers/reorder', { ids: order })
+    })
+  }
+
   /** 放下：把源站整条挪到目标站前/后，一次 POST 整份顺序（网页版同 endpoint）。 */
   function dropOn(targetId) {
     var source = drag.id
@@ -2054,7 +2135,12 @@ function MonitorView(props) {
     ids.splice(from, 1)
     var at = ids.indexOf(targetId)
     ids.splice(after ? at + 1 : at, 0, source)
-    run('order:' + source, '站点顺序已保存', function () {
+    var moved = null
+    for (var i = 0; i < providers.length; i += 1) if (providers[i].id === source) moved = providers[i]
+    var pos = ids.indexOf(source)
+    // 落在哪一页就翻到哪一页，否则跨页拖完看起来像「没生效」（网页版 persistOrder 同款）
+    setPage(Math.floor(pos / MONITOR_PAGE_SIZE) + 1)
+    run('order:' + source, '「' + ((moved && moved.name) || source) + '」已移到第 ' + (pos + 1) + ' 位', function () {
       return writeOp('POST', '/api/providers/reorder', { ids: ids })
     })
   }
@@ -2193,6 +2279,7 @@ function MonitorView(props) {
     run: run, notify: notify, toggleGroups: toggleGroups,
     openModal: openModal, closeModal: closeModal,
     startDrag: startDrag, endDrag: endDrag, hoverDrag: hoverDrag, dropOn: dropOn,
+    autoScroll: monitorAutoScroll, zone: zone, setZone: setZone, dropOnZone: dropOnZone,
     reload: reload, offers: offers, moveProvider: moveProvider,
   }
 
@@ -2247,8 +2334,38 @@ function MonitorView(props) {
   var addSiteBtn = h('button', { type: 'button', className: 'primary', onClick: function () { setShowAdd(true) } },
     Icon('plus', { size: 14 }), '新增站点')
 
+  // 跨页落点：分页时别的页卡片不在 DOM 里，靠上下两条虚线区接住（网页版 .drop-zone 同款）
+  function dropZone(dir, text) {
+    var blocked = dir === 'prev' ? safePage <= 1 : safePage >= pageCount
+    return h('div', {
+      className: 'drop-zone' + (zone === dir ? ' active' : ''),
+      'data-drop': dir,
+      hidden: blocked,
+      onDragOver: function (event) {
+        if (!drag.id) return
+        event.preventDefault()
+        event.stopPropagation()
+        if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
+        if (zone !== dir) setZone(dir)
+        monitorAutoScroll(event)
+      },
+      onDragLeave: function () { if (zone === dir) setZone('') },
+      onDrop: function (event) {
+        if (!drag.id) return
+        event.preventDefault()
+        event.stopPropagation()
+        dropOnZone(dir)
+      },
+    }, text)
+  }
+
   var sitesSection = providers.length
-    ? h('div', { className: 'sites-section' }, h('div', { className: 'monitor-sites' }, sitesHead, siteCards))
+    ? h('div', { className: 'sites-section' },
+        h('div', { className: 'monitor-sites' },
+          sitesHead,
+          dropZone('prev', '放到上一页'),
+          siteCards,
+          dropZone('next', '放到下一页')))
     : h('div', { className: 'sites-section' }, h(Empty, {
         title: '还没有站点',
         desc: '先添加一个中转站，填上它的地址和一个 Key，就能拉取模型列表开始比价。',
