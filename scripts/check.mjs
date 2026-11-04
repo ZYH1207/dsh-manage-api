@@ -1478,6 +1478,37 @@ try {
   fail('比价表横向排布', String(err && err.message ? err.message : err))
 }
 
+console.log('\n[2d3] 决策数据只拉一个字段（不再为了几 KB 搬整份 state）')
+try {
+  const routesSrc = await readFile(join(root, 'lib/routes.js'), 'utf8')
+  const routeOk =
+    /if \(sub === 'decisions' && method === 'GET'\)/.test(routesSrc) &&
+    /forwardToDaemon\(\{ port: config\.port \}, '\/api\/state\?panel=1'\)/.test(routesSrc) &&
+    /Array\.isArray\(state\.decisions\)/.test(routesSrc) &&
+    /decisions: pick\(result\.body\)/.test(routesSrc) &&
+    /decisions: pick\(db\)/.test(routesSrc)
+  if (routeOk) ok('host 新增 GET /api/manage-api/decisions — 取 daemon 全量、只把 decisions 发回来（daemon 挂了直读 db.json）')
+  else fail('decisions 路由', 'lib/routes.js 里没找到 decisions 路由或它的两处兜底')
+
+  const partsSrc = await readFile(join(root, 'src/parts/60-decision.js'), 'utf8')
+  if (/fetchJson\('decisions'\)/.test(partsSrc) && !/state\?full=1/.test(partsSrc)) {
+    ok('决策页只请求 /decisions — 不再自己拉 state?full=1')
+  } else {
+    fail('决策页取数', '仍在拉 state?full=1，或没改成 fetchJson(\'decisions\')')
+  }
+
+  // 任何页面都不该再为了某个字段去搬整份 state
+  const offenders = []
+  for (const name of ['05-overview.js', '10-monitor.js', '20-free.js', '30-gateway.js', '40-benchmark.js', '50-pricing.js', '60-decision.js', '70-probes.js', '80-usage.js']) {
+    const src = await readFile(join(root, 'src/parts', name), 'utf8')
+    if (/full=1/.test(src)) offenders.push(name)
+  }
+  if (!offenders.length) ok('9 个子页都没有 full=1 的整份快照请求')
+  else fail('仍有页面拉整份 state', offenders.join('、'))
+} catch (err) {
+  fail('决策数据只拉一个字段', String(err && err.message ? err.message : err))
+}
+
 // ── 结果 ────────────────────────────────────────────────────────────console.log('')
 if (failures.length) {
   console.error(`✗ ${failures.length} 项失败：`)
