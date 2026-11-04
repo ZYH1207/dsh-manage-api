@@ -1672,6 +1672,26 @@ try {
   } else {
     fail('令牌后识别', '缺 detect-kind 调用或 KIND_LABEL 回显')
   }
+
+  // 分组胶囊的数据源：卡片一度还读 monitorBuildViews 的 groups（只有 key/label/ratio），
+  // 渲染 g.name 就成了「未分组」——真实 GUI 里抓到的。必须改读聚合结果，并带上 label / 数值倍率。
+  const chipSourceOk =
+    /var groups = monitorGroupStatsOf\(ctx\.offers \|\| \[\], id\)/.test(monitorSrc) &&
+    !/var groups = view\.groups \|\| \[\]/.test(monitorSrc) &&
+    /label: stt\.name \|\| '未分组'/.test(monitorSrc) &&
+    /ratio: ratioValue/.test(monitorSrc)
+  if (chipSourceOk) ok('分组胶囊读聚合结果（组名 + 数值倍率 + 配色），不会退化成「未分组」')
+  else fail('分组胶囊数据源', '仍读 view.groups，或聚合结果缺 label / ratio')
+
+  // 令牌格在 3 格布局里被挤成半个字（真实 GUI 里「更换」只剩「更」）：放宽第 3 格并允许格内换行。
+  const bundleSrc = await readFile(join(root, 'lib/client.js'), 'utf8')
+  const tileCssOk =
+    /\.ma-root \.prov-tiles--3\{grid-template-columns:1\.18fr 0\.8fr 1fr!important\}/.test(bundleSrc) &&
+    /\.ma-root \.prov-tiles--3 b\{flex-wrap:wrap/.test(bundleSrc) &&
+    /\.ma-root \.prov-tiles--3 b > span,\.ma-root \.prov-tiles--3 b > button\{white-space:nowrap\}/.test(bundleSrc)
+  if (tileCssOk) ok('令牌格「更换 / 填写」不再被裁成半个字 — 第 3 格放宽 + 允许换行')
+  else fail('令牌格裁字', '缺 prov-tiles--3 的列宽 / 换行 / nowrap 覆盖')
+
 } catch (err) {
   fail('站点卡与网页端对齐', String(err && err.message ? err.message : err))
 }

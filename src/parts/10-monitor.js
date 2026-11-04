@@ -1293,8 +1293,17 @@ function monitorGroupStatsOf(offers, providerId) {
     var stt = byKey[order[i]]
     var ratioKeys = Object.keys(stt.ratios)
     var siteKeys = Object.keys(stt.siteRatios)
+    // 胶囊要显示「组名 + ×倍率」，所以这里顺手给出 label 与数值倍率：
+    // 卡片原先读的是 monitorBuildViews 的 groups（只有 key/label/ratio），拿不到配色与「混合」，
+    // 结果胶囊成了「未分组」；统一改读这里。
+    var ratioValue = ratioKeys.length === 1
+      ? monitorNum(ratioKeys[0])
+      : monitorNum(siteKeys.length === 1 ? siteKeys[0] : '')
     out.push({
-      name: stt.name,
+      key: stt.name || '未分组',
+      name: stt.name || '未分组',
+      label: stt.name || '未分组',
+      ratio: ratioValue,
       count: stt.count,
       uniform: ratioKeys.length === 1 ? ratioKeys[0] : '',
       mixed: ratioKeys.length > 1,
@@ -1638,7 +1647,8 @@ function monitorSiteCard(view, ctx) {
   var name = p.name || p.id
   var modalPane = ctx.modal && ctx.modal.id === id ? ctx.modal.pane : ''
   var expanded = !!ctx.groupOpen[id]
-  var groups = view.groups || []
+  // 分组倍率统计：从本站供给聚合（数量 / 统一倍率 / 混合 / 站点值 / 自定义 / 胶囊配色）
+  var groups = monitorGroupStatsOf(ctx.offers || [], id)
   var moreGroups = Math.max(0, groups.length - 6)
   var hasToken = !!p.hasAdminToken
   var tokenBroken = p.tokenStatus === 'invalid'
@@ -1689,8 +1699,8 @@ function monitorSiteCard(view, ctx) {
       ? h('span', { className: 'badge ok', title: '尾号 ' + String(p.adminTokenTail || '----') }, '已填')
       : h('span', { className: 'badge' }, '未填')
 
-  // 分组倍率统计：从本站供给聚合（数量 / 统一倍率 / 混合 / 站点值 / 自定义）
-  var groupStats = monitorGroupStatsOf(ctx.offers || [], id)
+  // 分组统计已在函数开头算好（同一份数据，胶囊与倍率弹窗共用）
+  var groupStats = groups
 
 
   var dragging = ctx.drag && ctx.drag.id === id
