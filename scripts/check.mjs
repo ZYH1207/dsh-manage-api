@@ -1920,6 +1920,55 @@ try {
   fail('最近请求表', String(err && err.message ? err.message : err))
 }
 
+console.log('\n[3p/4] 免费页的配额输入')
+try {
+  const freeSrc = await readFile(join(root, 'src/parts/20-free.js'), 'utf8')
+
+  // 根因：<input type=number> 不支持 select()/selectionStart，光标停在「1」后面敲 0 变成「10」，
+  // 于是「从 1 改回 0」根本敲不出来。改成 text + 聚焦全选。
+  const inputOk =
+    /type: 'text', inputMode: 'numeric'/.test(freeSrc) &&
+    !/type: 'number', min: 0, defaultValue/.test(freeSrc) &&
+    /onFocus: function \(event\) \{ event\.target\.select\(\) \}/.test(freeSrc)
+  if (inputOk) ok('配额输入框用 text + 聚焦全选：光标不会把「1」养成「10」')
+  else fail('配额输入框', '还是 type=number（select 无效），或没有 onFocus 全选')
+
+  // 只有 blur 提交时，敲完不点别处就等于没改；回车 / Esc 补上。
+  const keysOk =
+    /event\.key === 'Enter'/.test(freeSrc) && /event\.key === 'Escape'/.test(freeSrc) &&
+    /event\.target\.blur\(\)/.test(freeSrc)
+  if (keysOk) ok('回车提交、Esc 还原：不用非得点到别处才生效')
+  else fail('配额快捷键', '缺 Enter 提交或 Escape 还原')
+
+  // 0 是合法上限（停用），清空才是「不限量」；非法值 / 写失败都要把输入框改回原值。
+  const guardOk =
+    /Math\.round\(limit\) !== limit/.test(freeSrc) && /var revert = function/.test(freeSrc) &&
+    /fail\(res && res\.error\)/.test(freeSrc) && /}, fail\)/.test(freeSrc)
+  if (guardOk) ok('只收「不小于 0 的整数」；非法值或写失败会把输入框改回原值')
+  else fail('配额校验', '缺整数校验 / revert / 失败回调')
+
+  // limit<=0 原来画成「0/0 次 + 满格灰条」，看着像坏了；现在明说「已停用」。
+  const offOk =
+    /if \(q\.limit <= 0\)/.test(freeSrc) && /'停用中'/.test(freeSrc) &&
+    !/var ratio = q\.limit > 0 \? Math\.min\(1, q\.used \/ q\.limit\) : 1/.test(freeSrc)
+  if (offOk) ok('上限 0 渲染成「停用中」的中性设置值，不再假装是「用完了」的满格灰条')
+  else fail('上限 0 的渲染', '还在画 0/0 满格灰条，或没有「已停用」')
+
+  // 服务端只会给 exhausted；主动停用要说人话，别和「额度用完了」混一起。
+  const gateOk = /code: 'disabled', label: '已停用'/.test(freeSrc) &&
+    /judged\.quota\.limit <= 0/.test(freeSrc)
+  if (gateOk) ok('状态列把「上限 0」说成「已停用」，不沿用服务端的「额度用尽」')
+  else fail('停用状态文案', 'limit 0 仍显示额度用尽')
+
+  // 「不限」和「已停用」是两件事：读配额时 limit 不能被当成 falsy 抹掉。
+  const readOk = /if \(!raw \|\| typeof raw !== 'object'\) return null/.test(freeSrc) &&
+    /var limit = Number\(raw\.limit\)/.test(freeSrc) && /if \(!isFinite\(limit\)\) return null/.test(freeSrc)
+  if (readOk) ok('「不限量」(null) 与「上限 0」(停用) 分成两种状态，不靠 falsy 判断')
+  else fail('配额读取', 'limit 0 可能被当成「没有配额」')
+} catch (err) {
+  fail('免费页配额输入', String(err && err.message ? err.message : err))
+}
+
 // ── 结果 ────────────────────────────────────────────────────────────console.log('')
 if (failures.length) {
   console.error(`✗ ${failures.length} 项失败：`)

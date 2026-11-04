@@ -216,27 +216,82 @@
       var notify = props.notify || function () {}
       var reload = props.reload || function () {}
 
-      /** 配额上限失焦提交：清空 = 取消配额；否则沿用现有单位/窗口只改上限。 */
+      /**
+       * 配额上限提交。三种意图必须分清，否则「0」和「不限」会被当成同一件事：
+       *   清空 → null      取消配额（不限量，随便用）
+       *   0    → {limit:0} 停用（这个周期一次也不给这条模型）
+       *   >0   → {limit:n} 每天/每月最多 n
+       * 失焦和回车都提交；写失败就把输入框改回原值——界面上不能留一个其实没生效的数字。
+       */
       function commitQuota(offer, event) {
-        var raw = String(event.target.value == null ? '' : event.target.value).trim()
-        var limit = raw === '' ? null : Number(raw)
-        if (limit !== null && !isFinite(limit)) return
+        var input = event && event.target
         var current = offer.freeQuota || {}
         var currentLimit = current.limit === undefined || current.limit === null ? null : Number(current.limit)
-        if (limit === currentLimit) return
+        var revert = function () { if (input) input.value = currentLimit === null ? '' : String(currentLimit) }
+        var raw = String((input && input.value == null ? '' : input && input.value) || '').trim()
+        var limit = raw === '' ? null : Number(raw)
+        if (limit !== null && (!isFinite(limit) || limit < 0 || Math.round(limit) !== limit)) {
+          notify({ kind: 'err', text: '配额上限要填不小于 0 的整数（0 = 停用，清空 = 不限量）' })
+          revert()
+          return
+        }
+        if (limit === currentLimit) {
+          revert()
+          return
+        }
         var quota =
           limit === null
             ? null
             : { unit: current.unit || 'request', limit: limit, used: current.used || 0, window: current.window || 'day' }
+        var fail = function (err) {
+          revert()
+          notify({ kind: 'err', text: '失败：' + (err && typeof err === 'object' && err.message ? err.message : String(err || '未知错误')) })
+        }
         writeOp('POST', '/api/offers/' + encodeURIComponent(offer.id) + '/free-quota', { quota: quota }).then(function (res) {
           if (res && res.ok) {
-            notify({ kind: 'ok', text: limit === null ? '已取消这个模型的配额' : '配额上限改为 ' + limit })
+            notify({
+              kind: 'ok',
+              text:
+                limit === null
+                  ? '已取消这个模型的配额（不限量）'
+                  : limit === 0
+                    ? '已停用：这个模型的配额上限是 0'
+                    : '配额上限改为 ' + limit + ' ' + (FREE_UNIT[current.unit] || '次'),
+            })
             reload()
           } else {
-            var err = res && res.error
-            notify({ kind: 'err', text: '失败：' + (err && typeof err === 'object' && err.message ? err.message : String(err || '未知错误')) })
+            fail(res && res.error)
           }
-        })
+        }, fail)
+      }
+
+      /**
+       * 配额输入框。三件事缺一件就会出现「改不回 0」：
+       *   1. 聚焦全选——否则光标停在「1」后面敲 0 会变成「10」；
+       *   2. 回车直接提交——不用非得点到别处；
+       *   3. 0 是合法值（停用），清空才是「不限量」，标题里写清楚。
+       */
+      function quotaInputProps(offer, currentLimit) {
+        return {
+          // 用 text 而不是 number：`<input type=number>` 不支持 select()/selectionStart，
+          // 光标只能停在「1」后面，直接敲 0 就变成「10」——这是「改不回 0」的真正原因。
+          type: 'text', inputMode: 'numeric', autoComplete: 'off', spellCheck: false,
+          defaultValue: currentLimit === null ? '' : String(currentLimit),
+          key: offer.id + ':q:' + (currentLimit === null ? 'none' : currentLimit),
+          style: { width: '64px' },
+          title: '改上限：0 = 停用这条模型，清空 = 不限量；回车保存',
+          onFocus: function (event) { event.target.select() },
+          onKeyDown: function (event) {
+            if (event.key === 'Enter') {
+              event.preventDefault()
+              event.target.blur()
+            } else if (event.key === 'Escape') {
+              event.target.value = currentLimit === null ? '' : String(currentLimit)
+              event.target.blur()
+            }
+          },
+          onBlur: function (event) { commitQuota(offer, event) },
+        }
       }
 
       var model = React.useMemo(
@@ -252,6 +307,10 @@
             var daysLeft = Object.prototype.hasOwnProperty.call(offer, 'daysLeft')
               ? offer.daysLeft
               : gate ? null : freeDaysLeft(judged.quota, now)
+            // 上限 0 是「用户主动停用」，不是「额度用完了」：服务端只给 exhausted，这里要说人话
+            if (judged.quota && judged.quota.limit <= 0) {
+              gate = { code: 'disabled', label: '已停用', why: '配额上限是 0：这条模型不参与路由，把上限填大或清空即可恢复' }
+            }
             return { offer: offer, score: score, quota: judged.quota, gate: gate, daysLeft: daysLeft }
           })
           function ttft(row) { return row.score && typeof row.score.ttftMs === 'number' ? row.score.ttftMs : Infinity }
@@ -317,27 +376,30 @@
         var quotaNode
         if (!row.quota) {
           quotaNode = h('div', { className: 'quota' },
-            h('span', { className: 'quota-text', title: '未设置配额' }, '—'),
-            h('input', {
-              type: 'number', min: 0, defaultValue: '', key: offer.id + ':q:none',
-              disabled: false, title: '设置配额上限（清空=不设限）', style: { width: '70px' },
-              onBlur: function (event) { commitQuota(offer, event) },
-            }))
+            h('span', { className: 'quota-text', title: '没有配额：不限量，随便用' }, '不限'),
+            h('input', quotaInputProps(offer, null)))
         } else {
           var q = row.quota
-          var ratio = q.limit > 0 ? Math.min(1, q.used / q.limit) : 1
-          // 快用完是黄，用满是灰：进度条承担「还能不能继续用」的判断
-          var fillCls = ratio >= 1 ? ' empty' : ratio >= 0.8 ? ' warn' : ''
-          var title = (q.window === 'month' ? '每月重置' : '每天重置') + (q.resetAt ? ' · ' + freeReset(q.resetAt) : '')
-          quotaNode = h('div', { className: 'quota' },
-            h('div', { className: 'quota-track' },
-              h('div', { className: 'quota-fill' + fillCls, style: { width: Math.round(ratio * 100) + '%' } })),
-            h('span', { className: 'quota-text', title: title }, freeQty(q.used) + '/' + freeQty(q.limit) + ' ' + FREE_UNIT[q.unit]),
-            h('input', {
-              type: 'number', min: 0, defaultValue: String(q.limit), key: offer.id + ':q:' + q.limit,
-              title: '改上限；清空 = 取消配额', style: { width: '70px' },
-              onBlur: function (event) { commitQuota(offer, event) },
-            }))
+          var unitLabel = FREE_UNIT[q.unit] || '次'
+          var windowLabel = q.window === 'month' ? '每月' : '每天'
+          var quotaTitle = windowLabel + '重置' + (q.resetAt ? ' · ' + freeReset(q.resetAt) : '')
+          if (q.limit <= 0) {
+            // 0 不是「用完了」，是「这条模型停用」——别再画一根满格灰条，那看着像坏了。
+            // 状态列那颗「已停用」徽标负责喊话，这里只留中性的设置值，免得一行两个同款徽标。
+            quotaNode = h('div', { className: 'quota' },
+              h('span', { className: 'quota-text', style: { color: 'var(--faint)' }, title: quotaTitle + ' · 上限 0 = 停用，填更大数字或清空即可恢复' }, '停用中'),
+              h('input', quotaInputProps(offer, q.limit)))
+          } else {
+            var ratio = Math.min(1, q.used / q.limit)
+            // 快用完是黄，用满是灰：进度条承担「还能不能继续用」的判断
+            var fillCls = ratio >= 1 ? ' empty' : ratio >= 0.8 ? ' warn' : ''
+            quotaNode = h('div', { className: 'quota' },
+              h('div', { className: 'quota-track' },
+                h('div', { className: 'quota-fill' + fillCls, style: { width: Math.round(ratio * 100) + '%' } })),
+              h('span', { className: 'quota-text', title: quotaTitle },
+                freeQty(q.used) + '/' + freeQty(q.limit) + ' ' + unitLabel),
+              h('input', quotaInputProps(offer, q.limit)))
+          }
         }
         return {
           cells: [
