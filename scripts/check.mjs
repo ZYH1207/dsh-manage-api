@@ -1486,10 +1486,45 @@ try {
   const overviewSource = await readFile(join(root, 'src/parts/05-overview.js'), 'utf8')
 
   // 刻度原来借 fmtAmount，≥100 一律取整 → 173~174 四条刻度印成一样的数。
-  if (/function monitorAxisText\(/.test(monitorSource) && /monitorAxisText\(dispPrice\(/.test(monitorSource)) {
+  if (/function monitorAxisText\(/.test(monitorSource) && /monitorAxisText\(tick, balAxis\.step, settings\)/.test(monitorSource)) {
     ok('纵轴刻度按刻度间隔定小数位 — 以前借 fmtAmount，¥173.66 与 ¥173.19 都被取整成同一个数')
   } else {
     fail('纵轴刻度精度', 'monitorAxisText 不存在或刻度没用它')
+  }
+
+  // 纵轴取「好看的数」：以前直接拿 min..max 四等分，刻度是 ¥174.12 / ¥173.66 这种读不出意义的数。
+  const niceAxisOk =
+    /function monitorNiceAxis\(min, max, intervals, floorZero\)/.test(monitorSource) &&
+    /var balAxis = monitorNiceAxis\(/.test(monitorSource) &&
+    /var spendAxis = monitorNiceAxis\(0, Math\.max\.apply\(null, \[0\]\.concat\(spendVals\)\), 3, true\)/.test(monitorSource) &&
+    /balAxis\.ticks\.forEach\(/.test(monitorSource) &&
+    /spendAxis\.ticks\.forEach\(/.test(monitorSource) &&
+    !/monitorAxisText\(dispPrice\(max - \(max - min\) \* ratio, settings\)/.test(monitorSource)
+  if (niceAxisOk) {
+    ok('纵轴刻度落在整步长上 — 余额波动时印 ¥172.50 / ¥173.00 / ¥173.50 / ¥174.00，不再是 ¥174.12 / ¥173.66')
+  } else {
+    fail('纵轴取整', 'monitorNiceAxis 不存在，或 svg 里还在按 min..max 四等分')
+  }
+
+  // 花费轴从 0 起（柱高可比），余额轴不钉 0（钉 0 会把 1 元波动压成直线）。
+  if (/if \(floorZero\) start0 = Math\.max\(0, start0\)/.test(monitorSource) || /if \(floorZero\) lo = Math\.min\(0, lo\)/.test(monitorSource)) {
+    ok('花费轴钉 0、余额轴不钉 0 — 柱高可比，余额仍看得出小波动')
+  } else {
+    fail('双轴零点策略', 'monitorNiceAxis 里没找到 floorZero 处理')
+  }
+
+  // 副标题写首尾差：折线再准，用户也不该靠数格子猜「掉了多少」。
+  if (/var deltaText = \(function \(\) \{/.test(monitorSource) && /deltaText \|\| '余额合计与各站花费，按天'/.test(monitorSource)) {
+    ok('余额概览副标题带首尾差 — 「7 天 ¥173.94 → ¥172.72（-¥1.22，-0.70%）」')
+  } else {
+    fail('副标题首尾差', '卡片卡头没接 deltaText')
+  }
+
+  // 折线走势读屏读不出来，aria-label 里补「第一天 → 最后一天」。
+  if (/ariaText = selected === 'ALL' \? '余额合计与花费趋势'/.test(monitorSource) && /monitorEsc\(ariaText\)/.test(monitorSource)) {
+    ok('图表 aria-label 带余额首尾值 — 读屏用户也能知道这几天是涨是跌')
+  } else {
+    fail('图表 aria-label', '没找到带首尾值的 aria-label')
   }
 
   // 首日柱子从 x(0)-barW/2 起画会盖住左轴标签。
