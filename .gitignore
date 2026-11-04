@@ -6,3 +6,6 @@ node_modules/
 _drop_overview.py
 _patch_*.py
 tmp-smoke-*.cjs
+
+# 工作区本地记忆/缓存（不属于仓库内容）
+.workbuddy/
