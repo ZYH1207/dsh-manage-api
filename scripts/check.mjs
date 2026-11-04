@@ -628,7 +628,26 @@ try {
         const left = legacy.filter((name) => name in internals)
         if (left.length) throw new Error('__internals 仍导出：' + left.join(','))
       }],
-      ['MainPanel（中央主面板）', () => internals.MainPanel({})],      ['PanelSection（设置页分区）', () => internals.PanelSection({})],
+      ['MainPanel（中央主面板）', () => internals.MainPanel({})],
+      ['SettingsPanel（设置页分区）', () => internals.SettingsPanel({})],
+      // 设置页分区不再嵌整个工作台：以前 PanelSection 直接渲染 ManageShell(section)，
+      // 设置页里长出第二套顶栏 + 9 个页签 + 独立轮询，滚动条里再套滚动条。
+      ['设置页分区不含页签条/顶栏（已瘦身）', () => {
+        const tree = internals.SettingsPanel({})
+        const seen = []
+        const walk = (n) => {
+          if (!n || typeof n !== 'object') return
+          if (Array.isArray(n)) { n.forEach(walk); return }
+          if (typeof n.type === 'function') { walk(n.type(n.props)); return }
+          seen.push(n)
+          if (n.props && n.props.children !== undefined) walk(n.props.children)
+        }
+        walk(tree)
+        const bad = seen.filter((n) => n.props && (n.props.className === 'ma-tabs' || n.props.className === 'topbar'))
+        if (bad.length) throw new Error('设置页仍渲染了 ' + bad.map((n) => n.props.className).join('/'))
+        const pointed = seen.some((n) => n.props && n.props.href && String(n.props.href).startsWith('http://127.0.0.1:'))
+        if (!pointed) throw new Error('缺少网页版入口链接')
+      }],
       ...['MonitorView', 'FreeView', 'PricesView', 'DecisionView', 'ProbesView', 'GatewayView', 'UsageView', 'BenchmarkView'].map((name) => [
         name + '（真实信封）',
         () => {
@@ -1230,8 +1249,105 @@ try {
   fail('顶栏对齐', String(err && err.message ? err.message : err))
 }
 
-// ── 结果 ────────────────────────────────────────────────────────────
-console.log('')
+console.log('\n[3f/4] 页签可发现性')
+
+try {
+  const clientSource = await readFile(join(root, 'lib', 'client.js'), 'utf8')
+
+  // 9 个分区在 860px 左右溢出，旧样式把滚动条藏了 → 右侧分区静默消失。
+  // 只看 .ma-tabs 那条规则本身（注释里还会提到 scrollbar-width:none，别被它骗了）。
+  const tabsRule = (clientSource.match(/\.ma-root \.ma-tabs\{[^}]*\}/) || [''])[0]
+  if (/scrollbar-width:thin/.test(tabsRule) && !/scrollbar-width:none/.test(tabsRule)) {
+    ok('页签条不再隐藏滚动条', 'scrollbar-width:thin + 细滚动条，溢出了能看见还能滚')
+  } else {
+    fail('页签滚动条', '仍用 scrollbar-width:none 藏滚动条，溢出后右侧分区看不见')
+  }
+
+  if (/role: 'tablist'/.test(clientSource) && /role: 'tab'/.test(clientSource) && /aria-selected/.test(clientSource) && /aria-controls/.test(clientSource)) {
+    ok('页签有 tablist/tab 语义', 'role + aria-selected + aria-controls 指到同一个 tabpanel')
+  } else {
+    fail('页签 ARIA', '页签缺 role="tablist"/role="tab"/aria-selected')
+  }
+
+  if (/tabIndex: selected \? 0 : -1/.test(clientSource)) {
+    ok('roving tabindex', 'Tab 键只落在当前分区，其余页签 tabIndex=-1')
+  } else {
+    fail('roving tabindex', '所有页签都进 Tab 序列，键盘要按 9 次才过得去')
+  }
+
+  if (/event\.key === 'ArrowLeft'/.test(clientSource) && /event\.key === 'ArrowRight'/.test(clientSource) && /event\.key === 'Home'/.test(clientSource) && /event\.key === 'End'/.test(clientSource)) {
+    ok('页签支持 ←/→/Home/End', '键盘可切换分区，焦点跟着选中走')
+  } else {
+    fail('页签键盘', '缺方向键 / Home / End')
+  }
+
+  if (/dsh-manage-api:tab:v1/.test(clientSource) && /function isKnownTab\(/.test(clientSource) && /if \(saved && isKnownTab\(saved\)\)/.test(clientSource)) {
+    ok('记住上次停留的分区', 'localStorage dsh-manage-api:tab:v1，读回时按 TABS 白名单校验')
+  } else {
+    fail('记住分区', '未持久化，或读回时没做白名单校验（分区改名会推进空态）')
+  }
+
+  if (/className: 'ma-tabs-select'/.test(clientSource) && /@media \(max-width:860px\)/.test(clientSource)) {
+    ok('窄窗换成下拉', '860px 以下页签条收起，9 个分区改由 select 切换')
+  } else {
+    fail('窄窗下拉', '窄窗仍只能横向滚动，分区会被藏起来')
+  }
+
+  if (/ma-tabs-wrap\[data-more="1"\]::after/.test(clientSource) && /scrollWidth - el\.clientWidth/.test(clientSource)) {
+    ok('右侧渐隐只在能滚时出现', 'data-more 由 scrollWidth/clientWidth 实测决定，不遮最后一页签')
+  } else {
+    fail('右侧渐隐', '缺 data-more 判定，渐隐会常驻遮住最后一页签')
+  }
+} catch (err) {
+  fail('页签可发现性', String(err && err.message ? err.message : err))
+}
+
+// ── 3g) 偏好开关 + 设置页瘦身 ────────────────────────────────────────
+console.log('\n[3g/4] 偏好开关与设置页瘦身')
+
+try {
+  const clientSource = await readFile(join(root, 'lib', 'client.js'), 'utf8')
+
+  if (/dsh-manage-api:auto:v1/.test(clientSource) && /usePref\(AUTO_STORE_KEY/.test(clientSource)) {
+    ok('自动刷新开关会被记住', 'localStorage dsh-manage-api:auto:v1，重挂后仍是上次的选择')
+  } else {
+    fail('自动刷新开关', '刷新/重挂后回到默认开启，用户关掉也白关')
+  }
+
+  if (/dsh-manage-api:notify:v1/.test(clientSource) && /usePref\(NOTIFY_STORE_KEY/.test(clientSource)) {
+    ok('通知开关会被记住', 'localStorage dsh-manage-api:notify:v1')
+  } else {
+    fail('通知开关', '关掉通知后重开面板又冒出来')
+  }
+
+  // 工作台与设置页是两棵独立的 React 树：只落盘不广播的话，另一棵树要重挂才看到新值。
+  if (/var PREFS_EVENT = 'dsh-manage-api:prefs'/.test(clientSource) && /dispatchEvent\(new CustomEvent\(PREFS_EVENT\)\)/.test(clientSource) && /addEventListener\(PREFS_EVENT, sync\)/.test(clientSource)) {
+    ok('两棵树通过事件同步', '写偏好时广播 dsh-manage-api:prefs，另一棵树当场跟着变')
+  } else {
+    fail('偏好同步', '只写 localStorage 不广播，另一棵树要重挂才生效')
+  }
+
+  // 设置页里的「打开工作台」走宿主 layout 服务，而不是伪造一个 ctx.layout。
+  if (/MANAGE_CLIENT_CTX\.get\('layout', false\)/.test(clientSource) && /layoutSvc\.selectPanel\('manage-api'\)/.test(clientSource)) {
+    ok('设置页可跳到工作台', "ctx.get('layout').selectPanel('manage-api')")
+  } else {
+    fail('跳到工作台', '缺 layout.selectPanel，设置页只能给个死按钮')
+  }
+
+  // 瘦身判据：SettingsPanel 不再渲染 ManageShell（那会把 9 个页签整棵树搬进设置页）。
+  const panelStart = clientSource.indexOf('function SettingsPanel()')
+  const panelEnd = panelStart < 0 ? -1 : clientSource.indexOf('// ── 注册', panelStart)
+  const panelBody = panelStart < 0 || panelEnd < 0 ? '' : clientSource.slice(panelStart, panelEnd)
+  if (panelBody && !/ManageShell/.test(panelBody) && !/variant: 'section'/.test(panelBody)) {
+    ok('设置页不再嵌整个工作台', 'SettingsPanel 自成一块，无 ma-tabs / topbar / 独立 15 秒轮询')
+  } else {
+    fail('设置页瘦身', 'SettingsPanel 仍渲染 ManageShell(section)')
+  }
+} catch (err) {
+  fail('偏好开关与设置页瘦身', String(err && err.message ? err.message : err))
+}
+
+// ── 结果 ────────────────────────────────────────────────────────────console.log('')
 if (failures.length) {
   console.error(`✗ ${failures.length} 项失败：`)
   for (const item of failures) console.error('  - ' + item)
