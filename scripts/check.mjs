@@ -1783,6 +1783,65 @@ try {
   fail('弹窗口径与网页端一致', String(err && err.message ? err.message : err))
 }
 
+console.log('\n[3m/4] 站点页版式：倍率变动 / 同步记录置顶，排名与路由明细下线，告警沉底')
+try {
+  const monSrc = await readFile(join(root, 'src/parts/10-monitor.js'), 'utf8')
+
+  const changesOk =
+    /function MonitorChangesCard\(props\)/.test(monSrc) &&
+    /function monitorRatioPoint\(value\)/.test(monSrc) &&
+    /changes: Array.isArray\(monitorData\.changes\) \? monitorData\.changes : \[\]/.test(monSrc) &&
+    /第一次同步只记基线，之后才开始比较。/.test(monSrc)
+  if (changesOk) ok('站点页有「最近倍率变动」卡 — 读 /api/monitor 的 changes，倍率用 ×0.2 口径而不是金额')
+  else fail('最近倍率变动卡', '缺 MonitorChangesCard / monitorRatioPoint / changes 传参 / 空态文案')
+
+  const runsOk =
+    /function MonitorRunsCard\(props\)/.test(monSrc) &&
+    /runs: Array.isArray\(monitorData\.runs\) \? monitorData\.runs : \[\]/.test(monSrc) &&
+    /同步记录/.test(monSrc) && /run\.ok \? '成功' : '失败'/.test(monSrc) && /run\.error/.test(monSrc)
+  if (runsOk) ok('站点页有「同步记录」卡 — 时间 / 站点 / 耗时 / 结果，失败行直接给原因')
+  else fail('同步记录卡', '缺 MonitorRunsCard / runs 传参 / 成功失败 / error 渲染')
+
+  const removedOk =
+    !/MonitorRankingCard/.test(monSrc) && !/MonitorRoutingTable/.test(monSrc) &&
+    !/'站点排名'/.test(monSrc) && !/'最近路由明细'/.test(monSrc)
+  if (removedOk) ok('站点排名与最近路由明细已下线（组件与标题都不在了）')
+  else fail('旧组件未删净', '还有 MonitorRankingCard / MonitorRoutingTable / 站点排名 / 最近路由明细')
+
+  // 顺序：倍率变动 + 公告同排 → 同步记录 → 告警压最底
+  const atChanges = monSrc.lastIndexOf('h(MonitorChangesCard')
+  const atRuns = monSrc.lastIndexOf('h(MonitorRunsCard')
+  const atAlerts = monSrc.lastIndexOf('h(MonitorAlertsCard')
+  const orderOk = atChanges > 0 && atRuns > atChanges && atAlerts > atRuns
+  if (orderOk) ok('版式顺序：倍率变动与上游公告同排 → 同步记录 → 告警动态沉底')
+  else fail('版式顺序', `顺序不对 changes=${atChanges} runs=${atRuns} alerts=${atAlerts}`)
+
+  // 一轮同步失败会写 N 条一模一样的告警，300 条未读里大半是这个；同站点同标题合成一条
+  const dedupeOk =
+    /function monitorGroupAlerts\(rows\)/.test(monSrc) &&
+    /monitorGroupAlerts\(rows\.slice\(0, 40\)\)/.test(monSrc) &&
+    /'×' \+ item\.count/.test(monSrc)
+  if (dedupeOk) ok('告警按「站点 + 标题」合并，重复次数标 ×N — 不然一轮失败刷满整屏')
+  else fail('告警合并', '缺 monitorGroupAlerts / 调用点 / ×N 标记')
+
+  // 站点原始报错里带整段 JSON 或 Cloudflare HTML，原样铺出去会撑爆表格和告警卡
+  const truncOk =
+    /function monitorRunReason\(error\)/.test(monSrc) && /function monitorShortDetail\(detail\)/.test(monSrc) &&
+    /text\.length > 60/.test(monSrc) && /text\.length > 110/.test(monSrc) &&
+    /title: a\.detail/.test(monSrc)
+  if (truncOk) ok('报错正文掐掉 JSON / HTML 尾巴并截断（完整原文留在 title 里）')
+  else fail('报错截断', '缺 monitorRunReason / monitorShortDetail / 截断长度 / title 兜底')
+
+  const clientSrc = await readFile(join(root, 'lib/client.js'), 'utf8')
+  const cssOk =
+    /\.monitor-feed-count\{/.test(clientSrc) && /\.run-result\{white-space:nowrap\}/.test(clientSrc) &&
+    /\.run-reason\{display:inline-block/.test(clientSrc)
+  if (cssOk) ok('合并计数与结果列有配套样式（主题里没有这两个类）')
+  else fail('配套样式', 'EXTRA_CSS 缺 monitor-feed-count / run-result / run-reason')
+} catch (err) {
+  fail('站点页版式', String(err && err.message ? err.message : err))
+}
+
 // ── 结果 ────────────────────────────────────────────────────────────console.log('')
 if (failures.length) {
   console.error(`✗ ${failures.length} 项失败：`)

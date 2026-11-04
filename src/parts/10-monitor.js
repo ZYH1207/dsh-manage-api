@@ -1,4 +1,5 @@
-// ── 站点（移植网页版 renderMonitor：KPI → 余额概览 → 实时流量 → 站点卡网格 → 告警/排名 → 路由明细）──
+// ── 站点（移植网页版 renderMonitor：KPI → 余额概览 → 实时流量 → 站点卡网格 →
+//    最近倍率变动 / 上游公告 → 同步记录 → 告警动态）──
 // 数据源是宿主新通道 GET /api/manage-api/monitor?days=N（转 daemon 的 /api/monitor 产物：余额曲线 /
 // 站点账单花费 / 告警 / 公告 / 同步记录）。站点卡网格仍读 /api/state 快照（那是每张卡自己的用量口径，
 // 网页版也是分开的）。class 名与文案尽量和网页版 1:1。
@@ -853,7 +854,38 @@ function MonitorFlowCard(props) {
     body)
 }
 
-// ── 告警动态 / 站点排名 ───────────────────────────────────────
+// ── 告警动态 / 倍率变动 / 同步记录 ─────────────────────────────────
+
+/** 告警正文同理：daemon 把站点的原始报错整段塞进 detail，JSON/HTML 要掐掉，否则一条告警占半屏。 */
+function monitorShortDetail(detail) {
+  var text = String(detail || '').replace(/\s+/g, ' ').trim()
+  var cut = text.indexOf('{"')
+  if (cut > 0) text = text.slice(0, cut).trim()
+  text = text.replace(/[：:，,；;\s]+$/, '')
+  if (text.length > 110) text = text.slice(0, 108) + '…'
+  return text
+}
+
+/**
+ * 同站点同标题告警合成一条：一轮同步失败就会写 N 条一模一样的「采集失败」，
+ * 300 条未读里 290 条是这么堆出来的，铺开会把真正要处理的那条挤没。
+ */
+function monitorGroupAlerts(rows) {
+  var out = []
+  var index = {}
+  rows.forEach(function (a) {
+    var key = String(a.providerId || a.providerName || '') + '|' + String(a.title || '')
+    var hit = index[key]
+    if (!hit) {
+      hit = { row: a, count: 1 }
+      index[key] = hit
+      out.push(hit)
+      return
+    }
+    hit.count += 1
+  })
+  return out
+}
 
 function MonitorAlertsCard(props) {
   // 优先用 daemon 的告警流水（有已读状态）；拿不到时退回由快照派生的本地提醒
@@ -865,14 +897,17 @@ function MonitorAlertsCard(props) {
       h('p', null, fromDaemon
         ? '还没有告警。余额低于阈值、倍率变化、同步失败都会记在这里。'
         : '没有需要处理的告警，余额、令牌和路由都正常。'))
-    : h('div', { className: 'monitor-feed-scroll' }, rows.slice(0, 40).map(function (a) {
+    : h('div', { className: 'monitor-feed-scroll' }, monitorGroupAlerts(rows.slice(0, 40)).map(function (item) {
+        var a = item.row
         var level = a.level === 'danger' ? 'red' : 'yellow'
         var meta = [a.providerName, monitorAgo(a.at) || '刚刚'].filter(function (part) { return !!part }).join(' · ')
         return h('div', { key: a.id || a.key, className: 'monitor-feed-row' + (a.readAt ? ' read' : '') },
           h('span', { className: 'dot ' + level }),
           h('div', { className: 'monitor-feed-body' },
-            h('div', { className: 'monitor-feed-title' }, a.title),
-            a.detail ? h('div', { className: 'monitor-feed-detail' }, a.detail) : null,
+            h('div', { className: 'monitor-feed-title' },
+              a.title,
+              item.count > 1 ? h('span', { className: 'monitor-feed-count', title: '同站点同原因的告警合成了这一条' }, '×' + item.count) : null),
+            a.detail ? h('div', { className: 'monitor-feed-detail', title: a.detail }, monitorShortDetail(a.detail)) : null,
             h('div', { className: 'monitor-feed-meta' }, meta)))
       }))
 
@@ -894,30 +929,79 @@ function MonitorAlertsCard(props) {
     body)
 }
 
-function MonitorRankingCard(props) {
-  var rows = (props.ranking || []).slice(0, 20)
+/** 倍率涨跌：from/to 是分组倍率（不是钱），用 ×0.200 这种写法才不会被当成金额。 */
+function monitorRatioPoint(value) {
+  var n = monitorNum(value)
+  return n === null ? '—' : '×' + n.toFixed(3).replace(/0+$/, '').replace(/\.$/, '')
+}
+
+function MonitorChangesCard(props) {
+  var all = Array.isArray(props.changes) ? props.changes : []
+  var rows = all.slice(0, 12)
   var body = rows.length === 0
-    ? h('div', { className: 'empty small' }, h('p', null, '还没有站点排名，跑一轮探针后按得分排序。'))
-    : h('div', { className: 'monitor-feed-scroll' }, rows.map(function (r, i) {
-        var score = monitorNum(r.score)
-        var tone = score === null ? 'info' : score >= 80 ? 'ok' : score >= 60 ? 'warn' : 'danger'
-        return h('div', { key: r.providerId || 'rank' + i, className: 'monitor-flow-row' },
+    ? h('div', { className: 'empty small' },
+      h('p', null, '还没有变动。第一次同步只记基线，之后才开始比较。'))
+    : h('div', { className: 'monitor-feed-scroll' }, rows.map(function (row, i) {
+        var pct = monitorNum(row.pct)
+        // 涨 = 变贵 = danger，跌 = 变便宜 = ok（照网页版 changesCard 的语义）
+        var dir = pct === null ? 'flat' : pct > 0 ? 'up' : pct < 0 ? 'down' : 'flat'
+        var tone = dir === 'up' ? 'danger' : dir === 'down' ? 'ok' : ''
+        var label = pct === null ? '—' : (pct > 0 ? '+' : '') + Math.round(pct) + '%'
+        var when = monitorAgo(row.at)
+        return h('div', { key: row.id || (row.providerId || 'chg') + i, className: 'monitor-flow-row' },
           h('div', { className: 'monitor-flow-top' },
-            h('span', { className: 'monitor-flow-key', title: r.providerName || '' }, (i + 1) + '. ' + (r.providerName || r.providerId || '未知站点')),
-            h('span', { className: 'badge ' + tone }, score === null ? '未评分' : score.toFixed(1))),
+            h('span', { className: 'monitor-flow-key', title: row.key || '' }, row.key || '—'),
+            h('span', { className: 'badge ' + tone }, label)),
           h('div', { className: 'monitor-flow-meta' },
-            h('span', null, '在线率 ' + monitorPct(r.uptime)),
-            h('span', null, '平均首字 ' + monitorMs(r.avgTtft)),
-            h('span', null, (monitorNum(r.modelCount) || 0) + ' 个模型'),
-            h('span', null, (monitorNum(r.probes) || 0) + ' 次探针'),
-            h('span', null, monitorAgo(r.lastAt) || '还没探过')))
+            h('span', null, row.providerName || ''),
+            h('span', null, monitorRatioPoint(row.from) + ' → ' + monitorRatioPoint(row.to)),
+            when ? h('span', null, when) : null))
       }))
 
   return h('div', { className: 'card monitor-feed-card' },
     h('div', { className: 'card-head' },
-      h('div', null, h('h3', null, '站点排名'), h('div', { className: 'meta' }, '得分 / 在线率 / 首字，来自探针与流量样本')),
-      h('span', { className: 'hint', style: { margin: 0 } }, (monitorNum(props.probeTotal) || 0) + ' 次探针')),
+      h('div', null, h('h3', null, '最近倍率变动'),
+        h('div', { className: 'meta' }, '分组倍率涨跌，只记和上次同步的差')),
+      h('span', { className: 'hint', style: { margin: 0 } }, all.length + ' 条')),
     body)
+}
+
+/** 失败原因压成一行：站点的报错里常带整段 JSON 或 Cloudflare 的 HTML，原样铺出去会把表格撑爆。 */
+function monitorRunReason(error) {
+  var text = String(error || '').replace(/\s+/g, ' ').trim()
+  var cut = text.indexOf('{"')
+  if (cut > 0) text = text.slice(0, cut).trim()
+  text = text.replace(/[：:，,；;\s]+$/, '')
+  if (text.length > 60) text = text.slice(0, 58) + '…'
+  return text
+}
+
+/** 同步记录：每次采集的真值与失败原因都在这儿，跟告警分开——那是「事」，这是「跑」的记录。 */
+function MonitorRunsCard(props) {
+  var all = Array.isArray(props.runs) ? props.runs : []
+  var rows = all.slice(0, 12)
+  var body = rows.length === 0
+    ? h('div', { className: 'empty small' }, h('p', null, '还没有同步记录。点「立即同步」或等下一轮定时采集。'))
+    : h('div', { className: 'table-wrap' }, h('table', null,
+      h('thead', null, h('tr', null,
+        h('th', null, '时间'), h('th', null, '站点'), h('th', { className: 'num' }, '耗时'), h('th', null, '结果'))),
+      h('tbody', null, rows.map(function (run, i) {
+        return h('tr', { key: run.providerId + '-' + (run.at || i) },
+          h('td', { className: 'mono' }, monitorStamp(run.at)),
+          h('td', null, run.providerName || run.providerId || '—'),
+          h('td', { className: 'num' }, monitorMs(run.ms)),
+          h('td', { className: 'run-result' },
+            h('span', { className: 'badge ' + (run.ok ? 'ok' : 'danger') }, run.ok ? '成功' : '失败'),
+            run.ok ? null : h('span', { className: 'hint run-reason', title: run.error || '' }, monitorRunReason(run.error))))
+      }))))
+
+  return h('div', { className: 'card' },
+    h('div', { className: 'card-head' },
+      h('div', null, h('h3', null, '同步记录'),
+        h('div', { className: 'meta' }, '只读站点公开 / 后台数据，不打真实对话请求')),
+      h('span', { className: 'hint', style: { margin: 0 } }, '最近 ' + all.length + ' 次')),
+    body,
+    h('p', { className: 'hint' }, '余额要走站点后台接口，得先在站点卡上填「令牌」；令牌过期时这里会整排失败。'))
 }
 
 /** 公告正文压成纯文本：剥图片/链接/标题/粗体/行内码/列表/引用（与网页版 plainNotice 同口径）。 */
@@ -978,35 +1062,8 @@ function MonitorAnnouncementsCard(props) {
     body)
 }
 
-// ── 路由明细表 ────────────────────────────────────────────────
-
-function MonitorRoutingTable(props) {
-  var all = props.routing || []
-  if (all.length === 0) {
-    return h('div', { className: 'card' },
-      h('div', { className: 'card-head' }, h('h3', null, '最近路由明细')),
-      h('div', { className: 'empty small' }, h('p', null, '还没有路由记录。')))
-  }
-  return h('div', { className: 'card' },
-    h('div', { className: 'card-head' },
-      h('h3', null, '最近路由明细'),
-      h('span', { className: 'hint', style: { margin: 0 } }, '共 ' + all.length + ' 条')),
-    h('div', { className: 'table-wrap' }, h('table', null,
-      h('thead', null, h('tr', null,
-        h('th', null, '时间'), h('th', null, '模型'), h('th', null, '选中站点'), h('th', null, '结果'),
-        h('th', { className: 'num' }, '耗时'), h('th', { className: 'num' }, '首字'))),
-      h('tbody', null, all.slice(0, 12).map(function (r, i) {
-        var ok = r.outcome === 'ok'
-        return h('tr', { key: r.id || 'row' + i },
-          h('td', { className: 'mono' }, monitorStamp(r.ts)),
-          h('td', null, r.model || '—'),
-          h('td', null, r.chosenProviderName || '—'),
-          h('td', null, h('span', { className: 'badge ' + (ok ? 'ok' : 'danger') }, ok ? '成功' : '失败')),
-          h('td', { className: 'num' }, monitorMs(r.latencyMs)),
-          h('td', { className: 'num' }, monitorMs(r.ttftMs)))
-      })))),
-    h('p', { className: 'hint' }, '同步只读站点公开 / 后台数据，不会改站点设置。'))
-}
+// ── 路由明细表已移除（2026-11-04 用户要求：站点排名与最近路由明细都删掉，
+//    站点页只保留倍率变动、同步记录、上游公告、告警动态）──────────
 
 // ── 新增站点（POST /api/providers，再 POST /api/credentials）─────
 
@@ -2230,8 +2287,6 @@ function MonitorView(props) {
   var env = (props && props.state) || null
   var state = pickState(props || {}) || {}
   var providers = Array.isArray(state.providers) ? state.providers : []
-  var routing = Array.isArray(state.routing) ? state.routing : []
-  var ranking = Array.isArray(state.siteRanking) ? state.siteRanking : []
   var offers = Array.isArray(state.offers) ? state.offers : []
   var settings = state.settings || {}
   var fx = monitorFx(settings)
@@ -2723,14 +2778,9 @@ function MonitorView(props) {
       },
       onCancel: function () { setShowAdd(false) },
     }) : null,
+    // 两栏等高：倍率变动（窄，流水）+ 上游公告（宽，有站点胶囊）；照网页版的 monitor-cols--feed
     h('div', { className: 'monitor-cols monitor-cols--feed' },
-      h(MonitorAlertsCard, {
-        monitorAlerts: Array.isArray(monitorData.alerts) ? monitorData.alerts : null,
-        alerts: alerts,
-        unread: unreadAlerts,
-        busy: busy,
-        onRead: readAlerts,
-      }),
+      h(MonitorChangesCard, { changes: Array.isArray(monitorData.changes) ? monitorData.changes : [] }),
       h(MonitorAnnouncementsCard, {
         announcements: Array.isArray(monitorData.announcements) ? monitorData.announcements : [],
         busy: busy,
@@ -2740,9 +2790,15 @@ function MonitorView(props) {
           })
         },
       })),
-    h('div', { className: 'monitor-cols monitor-cols--feed' },
-      h(MonitorRankingCard, { ranking: ranking, probeTotal: state.probeTotal })),
-    h(MonitorRoutingTable, { routing: routing }),
+    h(MonitorRunsCard, { runs: Array.isArray(monitorData.runs) ? monitorData.runs : [] }),
+    // 告警压到最下面：它是「要处理的事」，看完上面的事实再动手
+    h(MonitorAlertsCard, {
+      monitorAlerts: Array.isArray(monitorData.alerts) ? monitorData.alerts : null,
+      alerts: alerts,
+      unread: unreadAlerts,
+      busy: busy,
+      onRead: readAlerts,
+    }),
     // 站点弹窗：卡片只留摘要，密钥/倍率/编辑/令牌/登录都在这里（照网页版 #prov-modal）
     documentModal ? h(MonitorSiteModal, { view: documentModal, ctx: ctx, pane: modal.pane, credentialId: modal.credentialId }) : null)
 }
