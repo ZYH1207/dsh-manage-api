@@ -564,7 +564,10 @@ try {
       source: 'daemon',
       state: {
         providers: [{ id: 'p1', name: '秋' }, { id: 'p2', name: '北辰' }],
-        offers: [{ id: 'o1', providerId: 'p1', upstreamName: '秋-官转', modelKey: 'deepseek-v4.1-flash', group: 'default' }],
+        offers: [
+          { id: 'o1', providerId: 'p1', upstreamName: '秋-官转', modelKey: 'deepseek-v4.1-flash', group: 'default', inPrice: 0.2, outPrice: 0.2, currency: 'CNY', priceUnit: 'per_mtok', ratio: 1, pricingMode: 'manual' },
+          { id: 'o2', providerId: 'p2', upstreamName: '北辰-官转', modelKey: 'deepseek-v4.1-flash', group: 'default', inPrice: 0.9, outPrice: 0.9, currency: 'CNY', priceUnit: 'per_mtok', ratio: 1, pricingMode: 'manual' },
+        ],
         ranked: [{ modelKey: 'deepseek-v4.1-flash', spreadPct: 63, providerCount: 2, rows: [
           { offerId: 'o1', providerId: 'p1', group: 'default', isCheapest: true, blendedCnyPerMtok: 0.36, ttftMs: 900, avgLatencyMs: 2200, cacheHitRate: 0.7 },
           { offerId: 'o2', providerId: 'p2', group: 'default', blendedCnyPerMtok: 0.97, ttftMs: 1200, avgLatencyMs: 2600, cacheHitRate: 0.5 }] },
@@ -576,6 +579,14 @@ try {
         routing: [{ id: 'r1', ts: Date.now(), model: 'deepseek-v4.1-flash', chosenProviderName: '秋', attempts: 2, outcome: 'ok', latencyMs: 2400, ttftMs: 900, failures: [{ providerName: 'wawazz', error: '连接失败：fetch failed', ms: 10480 }], candidates: [] }],
         usage: { totals: { requests: 2094, errors: 50, input: 448000000, output: 1081000, cached: 746000000, cacheCreation: 0, avgLatencyMs: 2400, avgTtftMs: 900 }, byProvider: [{ providerId: 'p1', requests: 100, input: 1000, output: 200 }], byDay: [] },
         probeTotal: 5000,
+        // 智能决策页只认 state.decisions（daemon 的 ?full=1 才带），插件侧不重算候选
+        decisions: [{
+          modelKey: 'deepseek-v4.1-flash',
+          candidates: [
+            { offerId: 'o1', providerId: 'p1', providerName: '秋', group: 'default', routable: true, price: 0.36, effective: 0.36, quality: 0.98, ttftMs: 900, status: 'ok', confidence: 'high', samples: 30 },
+            { offerId: 'o2', providerId: 'p2', providerName: '北辰', group: 'default', routable: true, price: 0.97, effective: 0.97, quality: 0.95, ttftMs: 1200, status: 'ok', confidence: 'high', samples: 30 },
+          ],
+        }],
         modelIndex: [{ name: 'deepseek-v4.1-flash', sites: 2 }, { name: 'glm-5.3-flash', sites: 3 }, { name: 'gpt-4o-mini', sites: 0 }],
         settings: {
           currency: 'CNY',
@@ -608,16 +619,15 @@ try {
         }),
         state: { ok: false, error: 'boom' }, busy: true, restart() {}, onReload() {},
       })],
-      ['PricesTab', () => internals.PricesTab({ state: fixtureState })],
-      ['DecisionsTab', () => internals.DecisionsTab({ state: fixtureState })],
-      ['ProbesTab', () => internals.ProbesTab({ state: fixtureState })],
-      ['UsageTab', () => internals.UsageTab({ state: fixtureState })],
       ['CostChip(有数据)', () => internals.CostChip({ sessionId: 'session-x' })],
       ['ManageIcon(size/active)', () => internals.ManageIcon({ size: 18, active: true })],
-      ['SitesTab（站点列表）', () => internals.SitesTab({ state: fixtureState, onReload() {} })],
-      ['SitesTab（空数据）', () => internals.SitesTab({ state: { ok: true, state: {} }, onReload() {} })],
-      ['KeysTab（Key 列表）', () => internals.KeysTab({ state: fixtureState, onReload() {} })],
-      ['SiteWizard（第 1 步）', () => internals.SiteWizard({ busy: false, onSubmit() {}, onCancel() {} })],
+      // 0.14.0 删掉的 7 个旧 Tab（SitesTab/KeysTab/SiteWizard/PricesTab/DecisionsTab/ProbesTab/UsageTab）
+      // 不得再出现在 __internals 里——它们是 787 行没人引用的死代码，旧 KeysTab 还在渲染 ••••tail。
+      ['旧 Tab 组件不再导出（死代码已清理）', () => {
+        const legacy = ['SitesTab', 'KeysTab', 'SiteWizard', 'PricesTab', 'DecisionsTab', 'ProbesTab', 'UsageTab']
+        const left = legacy.filter((name) => name in internals)
+        if (left.length) throw new Error('__internals 仍导出：' + left.join(','))
+      }],
       ['MainPanel（中央主面板）', () => internals.MainPanel({})],      ['PanelSection（设置页分区）', () => internals.PanelSection({})],
       ...['MonitorView', 'FreeView', 'PricesView', 'DecisionView', 'ProbesView', 'GatewayView', 'UsageView', 'BenchmarkView'].map((name) => [
         name + '（真实信封）',
@@ -635,8 +645,17 @@ try {
       ]),
       ['各子页空数据', () => {
         const empty = { ok: false, state: null }
-        for (const key of ['OverviewTab', 'PricesTab', 'DecisionsTab', 'ProbesTab', 'UsageTab']) {
-          internals[key]({ health: null, state: empty, busy: false, restart() {}, onReload() {} })
+        internals.OverviewTab({ health: null, state: empty, busy: false, restart() {}, onReload() {} })
+        for (const key of ['MonitorView', 'FreeView', 'PricesView', 'DecisionView', 'ProbesView', 'GatewayView', 'UsageView', 'BenchmarkView']) {
+          const fn = internals[key]
+          if (typeof fn !== 'function') throw new Error('缺少视图片段 ' + key)
+          fn({
+            api: { health: null, state: empty, busy: false, reload() {}, restart() {} },
+            health: null,
+            state: empty,
+            onGoTab() {},
+            onReload() {},
+          })
         }
       }],
     ]
@@ -704,10 +723,30 @@ try {
       walk(node)
       return out.join(' ')
     }
+    // 信封解包回归：视图拿到的 props.state 是 {ok, state} 信封而不是裸 state，
+    // 解错就会整页掉进空态。旧 Tab（DecisionsTab/ProbesTab）已随 0.14.0 删除，
+    // 这里改成对现存视图断言「渲染出了 fixture 里的真实内容」。
+    const viewPropsOf = () => ({
+      api: { health: fixtureHealth, state: fixtureState, busy: false, reload() {}, restart() {} },
+      health: fixtureHealth,
+      state: fixtureState,
+      onGoTab() {},
+      onReload() {},
+    })
     const envelopeCases = [
-      ['决策子页解出信封里的 routing', () => internals.DecisionsTab({ state: fixtureState }), '选中站点', '还没有路由记录'],
-      ['探针子页解出信封里的 scores', () => internals.ProbesTab({ state: fixtureState }), '个供给', '还没有探针数据'],
+      ['比价子页解出信封里的 offers', () => internals.PricesView(viewPropsOf()), 'deepseek-v4.1-flash'],
+      ['决策子页解出信封里的模型名', () => internals.DecisionView(viewPropsOf()), 'deepseek-v4.1-flash'],
+      ['探针子页解出信封里的站点名', () => internals.ProbesView(viewPropsOf()), '秋'],
     ]
+    for (const [label, render, mustHave] of envelopeCases) {
+      try {
+        const text = textOf(render())
+        if (text.includes(mustHave)) ok(label, `含「${mustHave}」`)
+        else fail(label, text.slice(0, 140))
+      } catch (err) {
+        fail(label, String(err && err.message ? err.message : err))
+      }
+    }
     for (const [label, render, mustHave, mustNot] of envelopeCases) {
       try {
         const text = textOf(render())

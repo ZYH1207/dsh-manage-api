@@ -1,6 +1,6 @@
 {
   "name": "dsh-manage-api",
-  "version": "0.13.1",
+  "version": "0.14.0",
   "description": "ManageAPI for DeepSeek Harness: native settings panel, daemon lifecycle, live usage and traffic feedback.",
   "repository": {
     "type": "git",
@@ -59,6 +59,8 @@
   },
   "scripts": {
     "check": "node scripts/check.mjs",
+    "merge": "node tools/merge-views.mjs",
+    "build": "node tools/merge-views.mjs && node tools/vendor-theme.mjs && node tools/embed-theme.mjs",
     "theme:vendor": "node tools/vendor-theme.mjs",
     "theme:embed": "node tools/embed-theme.mjs",
     "theme": "node tools/vendor-theme.mjs && node tools/embed-theme.mjs",

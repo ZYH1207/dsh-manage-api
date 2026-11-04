@@ -1,5 +1,5 @@
 // 把 src/parts/*.js 合并进 lib/client.js 的标记块。
-// 用法：node tools/merge-views.mjs
+// 用法：node tools/merge-views.mjs（或 npm run merge）
 // 片段文件按文件名排序拼接，纯 JS 语句（函数声明），不得含 import/export。
 import { readFileSync, writeFileSync, readdirSync, existsSync } from 'node:fs'
 import { join, dirname } from 'node:path'
@@ -20,11 +20,25 @@ if (b < 0 || e < 0 || e < b) {
   process.exit(1)
 }
 
-const files = existsSync(partsDir) ? readdirSync(partsDir).filter((f) => f.endsWith('.js')).sort() : []
-const body = files
-  .map((f) => '    // ── part: ' + f + ' ──\n' + readFileSync(join(partsDir, f), 'utf8').replace(/\s+$/, '') + '\n')
-  .join('\n')
+// 换行必须跟目标文件一致：lib/client.js 是 CRLF 检出（core.autocrlf=true），
+// src/parts/*.js 是 LF。以前这里写死 '\n'，每跑一次 merge 就把 6800 行的 parts
+// 区块从 CRLF 翻成 LF —— 内容没变，但 diff 一片红，真改动被淹没。
+const eol = /\r\n/.test(source) ? '\r\n' : '\n'
+const toEol = (text) => text.replace(/\r\n/g, '\n').split('\n').join(eol)
 
-const next = source.slice(0, b + BEGIN.length) + '\n' + body + source.slice(e)
-writeFileSync(target, next)
-console.log('merged ' + files.length + ' part(s): ' + files.join(', '))
+const files = existsSync(partsDir) ? readdirSync(partsDir).filter((f) => f.endsWith('.js')).sort() : []
+const body = toEol(
+  files.length
+    ? files
+        .map((f) => '    // ── part: ' + f + ' ──\n' + readFileSync(join(partsDir, f), 'utf8').replace(/\s+$/, '') + '\n')
+        .join('\n')
+    : '',
+)
+
+const next = source.slice(0, b + BEGIN.length) + eol + body + source.slice(e)
+if (next === source) {
+  console.log('merge: 无变化（' + files.length + ' 个片段已是目标文件的最新内容）')
+} else {
+  writeFileSync(target, next)
+  console.log('merged ' + files.length + ' part(s): ' + files.join(', '))
+}
