@@ -1535,7 +1535,7 @@ try {
   }
 
   // 账单没拉到时必须说「未采集 / 读不到账单」，不能把 actual=0 当今天花了 0。
-  if (/billKnown/.test(monitorSource) && /'未采集'|未采集/.test(monitorSource) && /今天还没拉到站点账单/.test(monitorSource)) {
+  if (/billKnown/.test(monitorSource) && /'未采集'|未采集/.test(monitorSource) && /账单未采集/.test(monitorSource)) {
     ok('真实花费区分「未采集」与「真的是 0」 — 站点 Key 过期时不再显示 ¥0.000')
   } else {
     fail('真实花费可辨识', 'monitorSpendKpi 里没找到 billKnown / 未采集 / 采集失败提示')

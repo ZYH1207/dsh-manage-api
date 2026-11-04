@@ -126,8 +126,10 @@ function OverviewStats(props) {
   // 不加括号串：卡片高度固定，两行放不下「（9/16 个站，按汇率折算 · 余额截至 …）」
   var balanceAt = typeof monitorBalanceFetchedAt === 'function' ? monitorBalanceFetchedAt(monitor) : ''
   var balanceAtText = typeof monitorShortAt === 'function' ? monitorShortAt(balanceAt) : ''
-  var coverageText = coverage.replace(/，$/, '')
-  var subParts = [coverageText, balanceAtText ? '余额截至 ' + balanceAtText : ''].filter(function (part) {
+  var coverageText = coverage.replace(/，$/, '').replace(' 个站', ' 站')
+  // 副标只有一行的高度（真机上 .stat .sub 的 nowrap 压过 .sub--wrap），所以字要省着写：
+  // 「余额截至 11-02 10:59」缩成「快照 11-02」——完整口径在 hint 里。
+  var subParts = [coverageText, balanceAtText ? '快照 ' + String(balanceAtText).slice(0, 5) : ''].filter(function (part) {
     return !!part
   })
   var balanceSub = totalCny === null

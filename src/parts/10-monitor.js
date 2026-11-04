@@ -363,10 +363,12 @@ function monitorSpendKpi(data, settings, range, onRange) {
       ? '站点未提供账单接口或令牌无效'
       : billKnown
         ? siteCount + ' 个站点账单'
-        : '今天还没拉到站点账单',
+        : '账单未采集',
     asOf,
     truncated ? '有明细未拉全' : '',
-    !billKnown && failedCount > 0 ? failedCount + ' 个站采集失败' : '',
+    // 副标在真机只有一行的高度（主题的 .stat .sub{white-space:nowrap} 压过我们的换行覆盖），
+    // 所以这里一律用最短说法：「10 个站采集失败」→「10 站采集失败」。
+    !billKnown && failedCount > 0 ? failedCount + ' 站采集失败' : '',
   ].filter(function (part) { return !!part }).join(' · ')
 
   return {
