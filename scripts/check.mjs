@@ -1880,6 +1880,46 @@ try {
   fail('暂停按钮', String(err && err.message ? err.message : err))
 }
 
+console.log('\n[3o/4] 接入页「最近请求」表')
+try {
+  const gwSrc = await readFile(join(root, 'src/parts/30-gateway.js'), 'utf8')
+  const clientSrc = await readFile(join(root, 'lib/client.js'), 'utf8')
+
+  // daemon 的 usage 是 OpenAI 字段（prompt_tokens / completion_tokens / total_tokens），
+  // 原来只读 Anthropic 的 input / output，于是 token 整列都是「—」。
+  const tokenOk =
+    /usage\.total_tokens/.test(gwSrc) && /usage\.prompt_tokens/.test(gwSrc) &&
+    /usage\.completion_tokens/.test(gwSrc) && /gatewayTokens\(prompt\)/.test(gwSrc) &&
+    !/\(Number\(usage\.input\) \|\| 0\) \+ \(Number\(usage\.output\) \|\| 0\)/.test(gwSrc)
+  if (tokenOk) ok('token 按 OpenAI 字段求和（total_tokens 优先，回退 prompt + completion），hover 给 prompt/completion/缓存命中')
+  else fail('token 口径', '还在读 usage.input / usage.output，或没读 total_tokens')
+
+  // 「选中站点」只画了分组胶囊，看不出是哪家站的；现在站点名和分组两段都给。
+  const pickOk =
+    /'站点 \/ 分组'/.test(gwSrc) && /className: 'gw-pick'/.test(gwSrc) &&
+    /className: 'gw-pick-site'/.test(gwSrc) && /className: 'gw-pick-sep'/.test(gwSrc) &&
+    gwSrc.indexOf('gw-pick-site') < gwSrc.indexOf('gatewayGroupChip(offers, row.chosenProviderId')
+  if (pickOk) ok('「站点 / 分组」两段都渲染（站点名 → 分组胶囊），列名同步改掉')
+  else fail('站点 / 分组', '只有分组胶囊，或缺站点名 / 分隔符 / 列名')
+
+  // 原来 h3 塞在 table-wrap 里 + 一行 .group-head「路由决策 37 / 40 成功」，像残留的分区标签。
+  const headOk =
+    /h\('div', \{ className: 'card' \}/.test(gwSrc) &&
+    /h\('div', \{ className: 'card-head' \}/.test(gwSrc) &&
+    /最近请求/.test(gwSrc) && /成功 ' \+ okCount \+ ' \/ ' \+ routing\.length/.test(gwSrc)
+  const strayOk = !/className: 'group-head' \}, '路由决策'/.test(gwSrc) &&
+    !/className: 'section-title' \}, '最近请求'/.test(gwSrc)
+  if (headOk && strayOk) ok('「最近请求」用正经卡片头（标题 + 条数/成功率），不再有孤零零的 .group-head 分区标签')
+  else fail('最近请求标头', '缺 card / card-head / meta，或 group-head 没拆掉')
+
+  const cssOk = /\.gw-pick\{display:inline-flex/.test(clientSrc) &&
+    /\.gw-pick-site\{color:var\(--text\)/.test(clientSrc) && /\.gw-pick-sep\{color:var\(--faint\)\}/.test(clientSrc)
+  if (cssOk) ok('站点 / 分组两段有配套间距与省略样式')
+  else fail('站点 / 分组样式', 'EXTRA_CSS 缺 gw-pick / gw-pick-site / gw-pick-sep')
+} catch (err) {
+  fail('最近请求表', String(err && err.message ? err.message : err))
+}
+
 // ── 结果 ────────────────────────────────────────────────────────────console.log('')
 if (failures.length) {
   console.error(`✗ ${failures.length} 项失败：`)

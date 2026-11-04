@@ -438,11 +438,31 @@
       var okCount = 0
       for (var i = 0; i < routing.length; i++) if (routing[i] && routing[i].outcome === 'ok') okCount++
 
-      // 最近请求：去掉 Key 列，只留「哪个模型 → 选中哪个站点」以及耗时/结果。
+      // 最近请求：去掉 Key 列，只留「哪个模型 → 选中哪个站点 / 分组」以及 token、耗时、结果。
+      // token 口径：daemon 存的是 OpenAI 字段（prompt_tokens / completion_tokens / total_tokens），
+      // 不是 Anthropic 的 input / output——原来只读 input + output，于是整列都是「—」。
+      var tokenTotal = function (usage) {
+        if (!usage) return 0
+        var total = Number(usage.total_tokens)
+        if (total > 0) return total
+        var prompt = Number(usage.prompt_tokens) || Number(usage.input) || 0
+        var completion = Number(usage.completion_tokens) || Number(usage.output) || 0
+        return prompt + completion
+      }
+      var tokenTitle = function (usage) {
+        if (!usage) return ''
+        var prompt = Number(usage.prompt_tokens) || Number(usage.input) || 0
+        var completion = Number(usage.completion_tokens) || Number(usage.output) || 0
+        var cached = Number(usage.prompt_cache_hit_tokens) || Number(usage.cached_tokens) || 0
+        var text = 'prompt ' + gatewayTokens(prompt) + ' / completion ' + gatewayTokens(completion)
+        if (cached > 0) text += '（prompt 里 ' + gatewayTokens(cached) + ' 命中缓存）'
+        return text
+      }
+
       var logHeads = [
         '时间',
         '请求模型',
-        '选中站点',
+        '站点 / 分组',
         { label: 'token', num: true },
         { label: '尝试', num: true },
         { label: '首字', num: true },
@@ -456,9 +476,13 @@
         var row = recent[r]
         if (!row) continue
         var usage = row.usage || {}
-        var tokens = (Number(usage.input) || 0) + (Number(usage.output) || 0)
+        var tokens = tokenTotal(usage)
+        // 「站点 / 分组」两段都要：只看分组不知道是哪家站的，只看站点又不知道走的哪个分组。
         var selected = row.chosenOfferId
-          ? gatewayGroupChip(offers, row.chosenProviderId, row.chosenGroup)
+          ? h('span', { className: 'gw-pick' },
+              h('span', { className: 'gw-pick-site', title: row.chosenProviderId || '' }, row.chosenProviderName || '站点'),
+              h('span', { className: 'gw-pick-sep' }, '/'),
+              gatewayGroupChip(offers, row.chosenProviderId, row.chosenGroup))
           : h('span', { className: 'vchip vchip-free' }, row.pool === 'free' ? '免费通道' : '未选中')
         var ok = row.outcome === 'ok'
         logRows.push({
@@ -466,7 +490,7 @@
             { cls: 'mono dim', node: gatewayDateTime(row.ts) },
             h('span', { className: 'mono' }, row.model || '—'),
             selected,
-            { num: true, node: tokens ? gatewayTokens(tokens) : '—' },
+            { num: true, node: tokens ? h('span', { title: tokenTitle(usage) }, gatewayTokens(tokens)) : '—' },
             { num: true, node: String(row.attempts == null ? 1 : row.attempts) },
             { num: true, node: row.ttftMs == null ? '—' : Math.round(row.ttftMs) + 'ms' },
             { num: true, node: row.latencyMs == null ? '—' : (row.latencyMs / 1000).toFixed(1) + 's' },
@@ -479,10 +503,15 @@
         ? h(Table, { heads: logHeads, rows: logRows, scroll: true })
         : h('div', { className: 'empty' }, '还没有请求经过网关', h('span', { className: 'hint' }, '通过 DSH 或别的客户端调用 ManageAPI 后，这里会按请求列出选站过程。'))
 
-      var logBlock = h('div', { className: 'table-wrap' },
-        h('h3', { className: 'section-title' }, '最近请求'),
-        h('div', { className: 'group-head' }, '路由决策', h('span', { className: 'hint' }, okCount + ' / ' + routing.length + ' 成功')),
-        logTable,
+      // 原来这里是「h3 最近请求」塞进表格容器 + 一行 .group-head「路由决策 37 / 40 成功」，
+      // 读起来像残留的分区标签；改成页面里其它卡一样的 card + card-head。
+      var logBlock = h('div', { className: 'card' },
+        h('div', { className: 'card-head' },
+          h('div', null,
+            h('h3', null, '最近请求'),
+            h('div', { className: 'meta' }, '按时间倒序 · 最近 ' + recent.length + ' 条 · 成功 ' + okCount + ' / ' + routing.length)),
+          h('span', { className: 'hint', style: { margin: 0 } }, '站点 / 分组 = 这次请求实际选中的供给')),
+        h('div', { className: 'table-wrap' }, logTable),
       )
 
       return h('section', { className: 'view' },
