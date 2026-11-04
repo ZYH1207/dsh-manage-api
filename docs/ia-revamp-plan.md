@@ -92,7 +92,7 @@
 
 - 补语义与键盘：`role="tablist"` / `role="tab"` / `aria-selected` / `aria-controls`；`←/→` 循环、`Home/End` 跳首尾；只有选中项 `tabIndex=0`，其余 `-1`。
 - 记住上次页签：`localStorage['dsh-manage-api:tab:v1']`，读回时校验在 `TABS` 白名单内（照 skill-explorer 的四道保险，存不进去降级为内存，不报错）。
-- 窄屏（`@media (max-width: 900px)`）：整行换成自绘下拉，选中项即当前页签。
+- 窄屏：~~整行换成自绘下拉~~ —— **0.16.4 按用户要求移除**。任何宽度都保留页签条，溢出靠细滚动条 + 右侧渐隐 + `←/→/Home/End`；下拉那版在设置页/窄面板里反而多占一行、还要两次点击。
 
 ### 3.3 设置分区瘦身
 

@@ -1333,10 +1333,11 @@ try {
     fail('记住分区', '未持久化，或读回时没做白名单校验（分区改名会推进空态）')
   }
 
-  if (/className: 'ma-tabs-select'/.test(clientSource) && /@media \(max-width:860px\)/.test(clientSource)) {
-    ok('窄窗换成下拉', '860px 以下页签条收起，9 个分区改由 select 切换')
+  // 窄窗下拉已被移除（用户要求）：任何宽度都保留页签条，靠横向滚动 + 渐隐提示发现右侧分区
+  if (/ma-tabs-select/.test(clientSource)) {
+    fail('窄窗下拉已移除', '仍存在 ma-tabs-select 下拉，窄窗会把分区收进 select')
   } else {
-    fail('窄窗下拉', '窄窗仍只能横向滚动，分区会被藏起来')
+    ok('所有宽度都用页签条', '不再在窄窗换成下拉；溢出时靠横向滚动 + 右侧渐隐')
   }
 
   if (/ma-tabs-wrap\[data-more="1"\]::after/.test(clientSource) && /scrollWidth - el\.clientWidth/.test(clientSource)) {
