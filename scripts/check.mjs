@@ -1450,6 +1450,34 @@ try {
   fail('金额与计数格式统一', String(err && err.message ? err.message : err))
 }
 
+console.log('\n[3i/4] 比价表横向排布（12 列要排得下，溢出时看得见滚动条）')
+try {
+  const clientSource = await readFile(join(root, 'lib', 'client.js'), 'utf8')
+  // 主题给 .pricing-table 定了 min-width:1000px，12 列的自然宽度一旦超过容器，右吸附列就会盖住「首字」列。
+  const narrowRules = [
+    '.ma-root .pricing-table td.mono{max-width:158px}',
+    '.ma-root .pricing-table td .group-chip-cell{max-width:146px}',
+    '.ma-root .pricing-table td input[type=number]{width:56px}',
+    '.ma-root .pricing-table .unit-cell select{width:64px!important}',
+  ]
+  const missing = narrowRules.filter((rule) => !clientSource.includes(rule))
+  if (!missing.length) ok('比价表收紧了模型名 / 分组 / 输入框 / 币种下拉的宽度 — 12 列能在面板宽度内排下')
+  else fail('比价表列宽收紧', '缺少规则：' + missing.join('、'))
+
+  if (/\.ma-root \.table-wrap\{scrollbar-width:thin/.test(clientSource) && /\.ma-root \.table-wrap::-webkit-scrollbar\{height:8px\}/.test(clientSource)) {
+    ok('表格横向溢出时滚动条可见 — 以前用 --hide-scrollbars 的观感等于「列被吃掉」')
+  } else {
+    fail('表格滚动条可见', '没找到 .table-wrap 的 thin scrollbar / 8px 滚动条规则')
+  }
+
+  // 币种下拉不能被压到显示不下 USD / CNY
+  const selRule = (clientSource.match(/\.pricing-table \.unit-cell select\{width:(\d+)px/) || [])[1]
+  if (Number(selRule) >= 60) ok(`币种下拉宽 ${selRule}px — 容得下 USD / CNY 三个字母`)
+  else fail('币种下拉宽度', `当前 ${selRule || '?'}px，会把 USD 截成 US`)
+} catch (err) {
+  fail('比价表横向排布', String(err && err.message ? err.message : err))
+}
+
 // ── 结果 ────────────────────────────────────────────────────────────console.log('')
 if (failures.length) {
   console.error(`✗ ${failures.length} 项失败：`)
