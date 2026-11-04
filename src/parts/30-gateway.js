@@ -31,13 +31,10 @@
       return { api: api, state: pickState({ state: p.state || api.state || null }), reload: p.onReload || api.reload || function () {} }
     }
 
-    /** 与网页版 formatTokens 同口径：B / M / K。 */
+    /** 与网页版 formatTokens 同口径：B / M / K。实现只有一份（基座 fmtTokenCount），
+     *  用量页的 usageFormatTokens 也走它。 */
     function gatewayTokens(value) {
-      var n = Number(value) || 0
-      if (n >= 1e9) return (n / 1e9).toFixed(2) + 'B'
-      if (n >= 1e6) return (n / 1e6).toFixed(2) + 'M'
-      if (n >= 1e3) return (n / 1e3).toFixed(1) + 'K'
-      return String(n)
+      return fmtTokenCount(value)
     }
 
     function gatewayDateTime(iso) {

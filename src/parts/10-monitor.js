@@ -99,14 +99,10 @@ function monitorCnyOf(provider, fx) {
   return cur === 'CNY' || cur === 'RMB' ? q : q * (fx || MONITOR_FX_FALLBACK)
 }
 
-/** 网页版 money()：不带符号——>=100 取整、>=1 两位、其余三位，没有数据给「—」。 */
+/** 网页版 money()：不带符号——>=100 取整、>=1 两位、其余三位，没有数据给「—」。
+ *  口径统一走基座的 fmtAmount()（与比价页 pricingMoney 同一份实现）。 */
 function monitorMoneyShort(value) {
-  var n = monitorNum(value)
-  if (n === null) return '—'
-  var abs = Math.abs(n)
-  if (abs >= 100) return n.toFixed(0)
-  if (abs >= 1) return n.toFixed(2)
-  return n.toFixed(3)
+  return fmtAmount(monitorNum(value))
 }
 
 /** 人民币金额按「显示币种」出符号与数字（母仓 priceText/priceSym 同口径）。

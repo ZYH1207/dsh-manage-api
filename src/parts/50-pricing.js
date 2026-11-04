@@ -87,13 +87,11 @@ function pricingSym(settings) {
   return pricingShowUsd(settings) ? '$' : '¥'
 }
 
-/** 与网页版 money() 同口径：≥100 取整、≥1 两位、其余三位。 */
+/** 与网页版 money() 同口径：≥100 取整、≥1 两位、其余三位。
+ *  以前这里自己算一遍（且用 n 而不是 |n| 判档），与站点页的 monitorMoneyShort 各写一份，
+ *  负数金额（价差）在两边会显示成不同位数；现在统一走基座 fmtAmount()。 */
 function pricingMoney(value) {
-  if (value === null || value === undefined || !isFinite(value)) return '—'
-  var n = Number(value)
-  if (n >= 100) return n.toFixed(0)
-  if (n >= 1) return n.toFixed(2)
-  return n.toFixed(3)
+  return fmtAmount(value)
 }
 
 function pricingPriceText(cny, settings) {

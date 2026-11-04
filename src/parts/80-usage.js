@@ -4,12 +4,9 @@
 
 var USAGE_RANGE_TITLE = '宿主只代理了 GET state（含最近 30 天），没有 /api/usage 路由：7 / 90 天切换不可用'
 
+/** token 计数 → B / M / K。与接入页 gatewayTokens 同一份实现（基座 fmtTokenCount）。 */
 function usageFormatTokens(value) {
-  var n = Number(value) || 0
-  if (n >= 1e9) return (n / 1e9).toFixed(2) + 'B'
-  if (n >= 1e6) return (n / 1e6).toFixed(2) + 'M'
-  if (n >= 1e3) return (n / 1e3).toFixed(1) + 'K'
-  return String(n)
+  return fmtTokenCount(value)
 }
 
 function usageTokenTotal(row) {

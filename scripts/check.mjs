@@ -20,6 +20,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 const root = dirname(dirname(fileURLToPath(import.meta.url)))
 const failures = []
 const checks = []
+// 客户端 bundle 在 [3/4] 里加载一次；后面的小节（格式口径等）要拿它的 __internals
+let clientInternals = null
 
 function ok(label, detail) {
   checks.push({ label, detail })
@@ -591,6 +593,7 @@ try {
 
     // ── 渲染冒烟：直接用假数据调用每个子页组件，确认不抛错 ──────────
     const internals = clientModule.__internals || {}
+    clientInternals = internals
     const fixtureState = {
       ok: true,
       source: 'daemon',
@@ -1388,6 +1391,63 @@ try {
   }
 } catch (err) {
   fail('偏好开关与设置页瘦身', String(err && err.message ? err.message : err))
+}
+
+// ── 3h) 金额 / 计数格式只有一份实现 ──────────────────────────────────
+console.log('\n[3h/4] 金额与计数格式统一（站点页 / 比价页 / 用量页 / 接入页同一份实现）')
+try {
+  const internals = clientInternals || {}
+  if (!internals.fmtAmount || !internals.fmtTokenCount) throw new Error('__internals 未导出 fmtAmount / fmtTokenCount')
+  // 站点页 monitorMoneyShort 与比价页 pricingMoney 都是网页版 money() 口径
+  const moneyCases = [
+    [0.36, '0.360'],
+    [12.5, '12.50'],
+    [1234.4, '1234'],
+    [-0.0004, '0.000'],
+    [null, '—'],
+  ]
+  const moneyOk = moneyCases.every(([input, want]) => internals.fmtAmount(input) === want)
+  if (moneyOk) ok('fmtAmount 与网页版 money() 同口径 — ≥100 取整 / ≥1 两位 / 其余三位，-0.000 归一')
+  else fail('fmtAmount 口径', moneyCases.map(([i, w]) => `${i}→${internals.fmtAmount(i)}(期望 ${w})`).join(' '))
+
+  const tokenCases = [
+    [520000000, '520.00M'],
+    [2000000000, '2.00B'],
+    [1500, '1.5K'],
+    [999, '999'],
+    [null, '0'],
+  ]
+  const tokenOk = tokenCases.every(([input, want]) => internals.fmtTokenCount(input) === want)
+  if (tokenOk) ok('fmtTokenCount 与网页版 formatTokens() 同口径 — B / M / K')
+  else fail('fmtTokenCount 口径', tokenCases.map(([i, w]) => `${i}→${internals.fmtTokenCount(i)}(期望 ${w})`).join(' '))
+
+  // 四个页面级格式化函数只做转调，不许再各写一遍取整规则（以前改一处漏一处）
+  const parts = {
+    '站点页 monitorMoneyShort': ['src/parts/10-monitor.js', 'monitorMoneyShort', 'fmtAmount'],
+    '比价页 pricingMoney': ['src/parts/50-pricing.js', 'pricingMoney', 'fmtAmount'],
+    '用量页 usageFormatTokens': ['src/parts/80-usage.js', 'usageFormatTokens', 'fmtTokenCount'],
+    '接入页 gatewayTokens': ['src/parts/30-gateway.js', 'gatewayTokens', 'fmtTokenCount'],
+  }
+  const bad = []
+  for (const [label, [file, name, base]] of Object.entries(parts)) {
+    const src = await readFile(join(root, file), 'utf8')
+    const start = src.indexOf(`function ${name}(`)
+    if (start < 0) {
+      bad.push(`${label}: 找不到函数`)
+      continue
+    }
+    // 函数体边界：向下找与声明行同缩进的单独一个 `}`（这些函数有的在模块作用域、有的嵌套在函数里）
+    const lineStart = src.lastIndexOf('\n', start) + 1
+    const indent = src.slice(lineStart, start)
+    const end = src.indexOf(`\n${indent}}`, start)
+    const body = end < 0 ? src.slice(start) : src.slice(start, end)
+    if (!body.includes(`${base}(`)) bad.push(`${label}: 没有转调 ${base}`)
+    if (/toFixed\(/.test(body)) bad.push(`${label}: 仍在自己算取整`)
+  }
+  if (!bad.length) ok('页面级格式函数只剩转调 — 取整规则只在基座实现一次')
+  else fail('格式函数转调', bad.join('；'))
+} catch (err) {
+  fail('金额与计数格式统一', String(err && err.message ? err.message : err))
 }
 
 // ── 结果 ────────────────────────────────────────────────────────────console.log('')
