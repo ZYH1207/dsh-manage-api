@@ -69,9 +69,13 @@ function monitorPct(value) {
   return n === null ? '—' : (n * 100).toFixed(1) + '%'
 }
 
+/** 人民币金额 → 显示币种（符号 + 数字）。与 monitorPriceText 等价，
+    保留这个名字是因为站点卡的余额/阈值都走它。 */
 function monitorMoney(value) {
   var n = monitorNum(value)
-  return n === null ? '—' : fmtMoney(n)
+  if (n === null) return '—'
+  var v = dispPrice(n)
+  return v === null ? '—' : priceSym() + fmtAmount(v)
 }
 
 function monitorTokens(value) {
@@ -80,12 +84,10 @@ function monitorTokens(value) {
 }
 
 /** 美元 → 人民币：settings.fxUsdCny，其次 settings.fx.USD，最后 7.2 */
+/** 1 USD = ? CNY。统一走基座的 rateCny()：真源 settings.fx.rates.CNY，回退 fxUsdCny，
+    最后 7.2。以前这里只读 fxUsdCny / fx.USD，和比价页读的不是同一个键。 */
 function monitorFx(settings) {
-  var s = settings || {}
-  var direct = monitorNum(s.fxUsdCny)
-  if (direct && direct > 0) return direct
-  if (s.fx && typeof s.fx === 'object') return monitorNum(s.fx.USD) || monitorNum(s.fx.usd) || MONITOR_FX_FALLBACK
-  return MONITOR_FX_FALLBACK
+  return typeof rateCny === 'function' ? rateCny(settings) : MONITOR_FX_FALLBACK
 }
 
 /** 站点余额折成人民币；没有余额数据返回 null（不能拿 0 冒充）。 */
@@ -107,9 +109,11 @@ function monitorMoneyShort(value) {
   return n.toFixed(3)
 }
 
-/** 网页版 priceSym() + money()：插件统一按人民币显示（不做 displayCurrency 切换）。 */
-function monitorPriceText(cny) {
-  return '¥' + monitorMoneyShort(cny)
+/** 人民币金额按「显示币种」出符号与数字（母仓 priceText/priceSym 同口径）。
+    以前这里写死 '¥'，顶栏切到美元时整页仍是 ¥，和比价页对不上。 */
+function monitorPriceText(cny, settings) {
+  var v = dispPrice(cny, settings)
+  return v === null ? '—' : priceSym(settings) + fmtAmount(v)
 }
 
 function monitorTimeOnly(ts) {
@@ -447,9 +451,9 @@ function monitorChartSvg(balanceSeries, spendSeries, options) {
     var y = padT + innerH * ratio
     parts.push('<line class="grid-line" x1="' + padL + '" y1="' + y.toFixed(1) + '" x2="' + (W - padR) + '" y2="' + y.toFixed(1) + '"/>')
     parts.push('<text class="axis-label" x="' + (padL - 8) + '" y="' + (y + 4).toFixed(1) + '" text-anchor="end">' +
-      '¥' + monitorEsc(monitorMoneyShort(max - (max - min) * ratio)) + '</text>')
+      monitorEsc(priceSym() + fmtAmount(dispPrice(max - (max - min) * ratio))) + '</text>')
     parts.push('<text class="axis-label" x="' + (W - padR + 8) + '" y="' + (y + 4).toFixed(1) + '" text-anchor="start">' +
-      '¥' + monitorEsc(monitorMoneyShort(spendMax * (1 - ratio))) + '</text>')
+      monitorEsc(priceSym() + fmtAmount(dispPrice(spendMax * (1 - ratio)))) + '</text>')
   })
 
   // 柱：全部站点时按站堆叠，选中单站时只有一根淡色柱

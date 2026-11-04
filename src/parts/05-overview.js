@@ -44,7 +44,7 @@ function OverviewHeadline(props) {
       '，现在选「',
       h('strong', null, line.providerName),
       '」最划算：',
-      h('strong', null, fmtMoney(line.price) + '/百万 token'),
+      h('strong', null, dispMoney(line.price) + '/百万 token'),
       '，比最贵的站省 ',
       h('strong', null, line.spreadPct),
       '%',
@@ -96,7 +96,36 @@ function OverviewStats(props) {
   var providers = Array.isArray(props.providers) ? props.providers : []
   var settings = props.settings || {}
   var fx = typeof monitorFx === 'function' ? monitorFx(settings) : 7.2
-  var totalCny = overviewBalanceCny(providers, fx)
+
+  // 总金额的口径与网页端一致：用 /api/monitor 的 balanceSeries 末点 total（后端按
+  // 近 7 天采集记录算好的），而不是前端把所有 provider.quotaRemaining 相加。
+  //
+  // 为什么不能用前端求和：有些站很久没采到余额（令牌失效等），quotaRemaining 是
+  // 十几天前的旧值；把它加进"总金额"等于把未知当已知。本地实测过：前端求和 ¥175.34，
+  // 后端口径 ¥172.24，差的 ¥3.10 全来自 5 个停在 10-22 的站。
+  var monitor = props.spendData || {}
+  var series = Array.isArray(monitor.balanceSeries) ? monitor.balanceSeries : []
+  var lastPoint = null
+  for (var si = series.length - 1; si >= 0; si -= 1) {
+    if (series[si] && typeof series[si].total === 'number') {
+      lastPoint = series[si]
+      break
+    }
+  }
+  var totalCny = lastPoint ? lastPoint.total : overviewBalanceCny(providers, fx)
+  var withBalance = (monitor.kpi && Number(monitor.kpi.withBalance)) || (lastPoint ? Object.keys(lastPoint.perProvider || {}).length : 0)
+  var providerCount = (monitor.kpi && Number(monitor.kpi.providerCount)) || providers.length
+  var coverage = withBalance > 0 && providerCount > 0 ? withBalance + '/' + providerCount + ' 个站，' : ''
+
+  // 主数字按显示币种，副标题给另一个币种的等值（对齐母仓 app.js:3278-3284）：
+  // 以前主数字写死 ¥、副标题写死 $，切到美元后主副两行就自相矛盾。
+  var usdShown = showUsd(settings)
+  var balanceMain = totalCny === null ? '—' : dispMoney(totalCny, settings)
+  var balanceSub = totalCny === null
+    ? '还没有余额数据'
+    : usdShown
+      ? '≈ ¥' + fmtAmount(totalCny) + '（' + coverage + '按汇率折算）'
+      : '≈ $' + fmtAmount(totalCny / fx) + '（' + coverage + '按汇率折算）'
   // 顺序固定（用户 2026-11-02 指定）：站点 → 总金额 → 真实花费 → 模型供给 → 可横向比较
   return h(
     'div',
@@ -113,11 +142,11 @@ function OverviewStats(props) {
     }),
     monitorKpiCard('ov-balance', {
       k: '总金额',
-      v: totalCny === null ? '—' : monitorPriceText(totalCny),
-      sub: totalCny === null ? '还没有余额数据' : '≈ $' + monitorMoneyShort(totalCny / fx) + '（按汇率折算）',
+      v: balanceMain,
+      sub: balanceSub,
       ic: 'wallet',
       tint: 'tint-accent',
-      hint: '所有站点余额折成人民币后求和（外币站按当前汇率）',
+      hint: '近 7 天采集到余额的站点合计（外币站按当前汇率折算）；没有采集记录的站不计入，副标题标了覆盖数',
     }),
     h(OverviewSpendCard, { settings: settings, data: props.spendData }),
     monitorKpiCard('ov-offers', {
@@ -318,7 +347,6 @@ function OverviewView(props) {
     var rank = rankingMap[provider.id]
     var issue = issueMap[provider.id]
     var dotClass = issue ? (issue.severe ? 'red' : 'yellow') : rank ? 'green' : 'gray'
-    var sym = (provider.currency || 'CNY') === 'USD' ? '$' : '¥'
 
     var scoreCell = rank
       ? h(
@@ -358,8 +386,11 @@ function OverviewView(props) {
         { num: true, node: healthy ? h(Badge, { tone: 'ok' }, healthy) : h(Badge, null, 0) },
         {
           num: true,
+          // 余额是「站点原生币种」：先折人民币、再按显示币种出（与网页版 dispAmount 同口径）。
+          // 以前是 sym + fmtMoney()，符号按站点币种拼、数字不折算，于是出现 $¥6.93 这种
+          // 「既多一个符号、又和站点页的 ¥46.20 对不上」的单元格。
           node: hasQuota
-            ? h('span', null, sym + fmtMoney(provider.quotaRemaining))
+            ? h('span', null, dispMoneyOf(provider.quotaRemaining, provider.currency))
             : h('span', { style: { color: 'var(--faint)' } }, '未录入'),
         },
         {

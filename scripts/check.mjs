@@ -1093,6 +1093,64 @@ try {
   fail('前端数据层不变量', String(err && err.message ? err.message : err))
 }
 
+console.log('\n[3d/4] 显示币种口径（对齐母仓 web/app.js）')
+try {
+  const clientSource = await readFile(join(root, 'lib', 'client.js'), 'utf8')
+  const overviewSource = await readFile(join(root, 'src', 'parts', '05-overview.js'), 'utf8')
+  const monitorSource = await readFile(join(root, 'src', 'parts', '10-monitor.js'), 'utf8')
+  // 断言只看代码：注释里提到旧写法（如 "sym + fmtMoney"）不算违规
+  const stripComments = (text) => text.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|\s)\/\/[^\n]*/g, '')
+  const overviewCode = stripComments(overviewSource)
+  const monitorCode = stripComments(monitorSource)
+
+  const hasCore = ['showUsd', 'rateCny', 'dispPrice', 'dispAmount', 'dispMoneyOf', 'priceSym'].every((name) =>
+    new RegExp(`function ${name}\\(`).test(clientSource),
+  )
+  if (hasCore) {
+    ok('显示币种四件套齐全', 'showUsd / rateCny / dispPrice / dispAmount / dispMoneyOf / priceSym')
+  } else {
+    fail('显示币种四件套', '缺函数定义（会有页面绕过折算）')
+  }
+
+  if (/function rateCny\(settings\)[\s\S]{0,400}fx\.rates\.CNY/.test(clientSource)) {
+    ok('汇率真源优先 settings.fx.rates.CNY', '与母仓 rateCny() 同序，fxUsdCny 仅作镜像回退')
+  } else {
+    fail('汇率真源', '未优先读 fx.rates.CNY')
+  }
+
+  if (/dispMoneyOf\(provider\.quotaRemaining, provider\.currency\)/.test(overviewCode) && !/sym \+ fmtMoney\(/.test(overviewCode)) {
+    ok('概览速览表余额走 dispMoneyOf', '站点原生币种先折人民币再按显示币种出，不再 sym + fmtMoney')
+  } else {
+    fail('概览速览表余额', '仍是 sym + fmtMoney（会出现 ¥¥ / $¥，且不折算）')
+  }
+
+  if (!/'¥' \+ monitorMoneyShort/.test(monitorCode) && /function monitorPriceText\(cny, settings\)/.test(monitorCode)) {
+    ok('站点页金额跟随显示币种', 'monitorPriceText 不再硬编码 ¥，图表轴标签同源')
+  } else {
+    fail('站点页金额', 'monitorPriceText 仍写死 ¥ 或签名未带 settings')
+  }
+
+  if (/cur-switch/.test(clientSource) && /displayCurrency: next/.test(clientSource) && /aria-pressed/.test(clientSource)) {
+    ok('顶栏有币种开关', 'cur-switch + aria-pressed + PATCH /api/settings {displayCurrency}')
+  } else {
+    fail('顶栏币种开关', '未见 cur-switch / 写设置调用')
+  }
+
+  if (/balanceSeries/.test(overviewCode) && /lastPoint \? lastPoint\.total/.test(overviewCode) && /overviewBalanceCny\(providers, fx\)/.test(overviewCode)) {
+    ok('总金额用 balanceSeries 末点（与网页端同源）', '前端求和仅作无监控数据时的兜底')
+  } else {
+    fail('总金额口径', '仍是前端求和，会把长期未采集的旧余额算进总额')
+  }
+
+  if (/setDisplaySettings\(/.test(clientSource) && /stateRes\.body\.state\.settings/.test(clientSource)) {
+    ok('每次 state 刷新同步显示币种', '深层格式化调用点靠 DISPLAY_SETTINGS 兜底')
+  } else {
+    fail('显示币种同步', 'useApi 未把 settings 交给格式化层')
+  }
+} catch (err) {
+  fail('显示币种口径', String(err && err.message ? err.message : err))
+}
+
 // ── 结果 ────────────────────────────────────────────────────────────
 console.log('')
 if (failures.length) {
