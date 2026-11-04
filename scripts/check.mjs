@@ -1151,6 +1151,40 @@ try {
   fail('显示币种口径', String(err && err.message ? err.message : err))
 }
 
+console.log('\n[3e/4] 顶栏对齐网页端')
+
+try {
+  const clientSource = await readFile(join(root, 'lib', 'client.js'), 'utf8')
+
+  const controls = ['文档', 'notify-btn', 'notify-panel', 'cur-switch', '条供给可路由', '网关']
+  if (controls.every((label) => clientSource.includes(label))) {
+    ok('顶栏控件齐全', '文档 / 通知 / 刷新 / 自动刷新 / 币种 / 供给可路由 / 网关状态')
+  } else {
+    fail('顶栏控件', '缺少与网页端对齐的控件')
+  }
+
+  if (/function buildNotifications\(/.test(clientSource) && /quota:/.test(clientSource) && /health:/.test(clientSource) && /fail:/.test(clientSource)) {
+    ok('通知规则与网页端一致', '低余额 / 站点异常（按站聚合）/ 路由事件三类')
+  } else {
+    fail('通知规则', '缺少 buildNotifications 或三类规则')
+  }
+
+  if (/dsh-manage-api:notify-read:v1/.test(clientSource) && /localStorage/.test(clientSource)) {
+    ok('通知已读有本地持久化', 'localStorage 按 id 记忆，最多保留 300 条')
+  } else {
+    fail('通知已读持久化', '未找到 localStorage key')
+  }
+
+  // 定义本身也算一次匹配，所以按"调用点数量"判断：只允许那 1 处 function 声明
+  if ((clientSource.match(/statusPill\(/g) || []).length <= 1) {
+    ok('顶栏不再渲染状态 pill', '守护进程状态改为带 title 的圆点，位置与网页端一致')
+  } else {
+    fail('顶栏状态', '仍在渲染 statusPill（与网页端多一个控件）')
+  }
+} catch (err) {
+  fail('顶栏对齐', String(err && err.message ? err.message : err))
+}
+
 // ── 结果 ────────────────────────────────────────────────────────────
 console.log('')
 if (failures.length) {

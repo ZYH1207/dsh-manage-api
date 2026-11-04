@@ -181,6 +181,8 @@ dsh plugin --profile desktop add "link:D:/AgentWorkPlace/DSH/dsh-manage-api"
 
 ## 变更记录
 
+- **0.13.0** —— 顶栏对齐网页端。右侧按网页端顺序补齐：**文档**（打开 daemon 自带的 `#help`，不另写一份帮助）→ **通知**（铃铛 + 未读红点 + 下拉面板 + 全部已读）→ 刷新 → 自动刷新 → **¥ CNY / $ USD** → **N 条供给可路由** → **网关运行中/已关闭** → 守护进程状态点。通知规则与网页端 `buildNotifications()` 同源：① 余额偏低（阈值取 `settings.balanceWarnUsd`，人民币站按汇率折算后比，0 = 关闭）；② 站点异常（`degraded`/`unstable`/`stale` 按站聚合，避免同站刷屏）；③ 最近路由事件（全部失败 / 自动切换）。已读状态按 id 存 `localStorage`（`dsh-manage-api:notify-read:v1`，只留最近 300 条），与网页端一样不落服务端。样式全部复用主题里已有的 `.notify-*` / `.top-btn` / `.badge`，没有新写视觉。窄屏顶栏允许换行（900px 实测仍单行）。自检 136 → 140 项。
+
 - **0.12.3** —— 总金额口径与网页端对齐。概览「总金额」原先由前端把所有 `provider.quotaRemaining` 相加（¥175.34），而网页端用的是 `/api/monitor` 里后端算好的 `balanceSeries` 末点 `total`（¥172.24）。差的 ¥3.10 不是汇率也不是舍入：5 个人民币站的余额停在 10-22（令牌失效，采集全失败），前端求和把 13 天前的旧值当成了当前余额。现在改用 `balanceSeries` 末点（数据本来就在概览已拉的 `/monitor` 里，不多一次请求），副标题标注覆盖数「≈ $25.84（9/16 个站，按汇率折算）」，没采集记录的站不计入。同时母仓 `core/providers.js` 修了一个 TDZ：`lastError` 声明在 `if (adminToken)` 块之后，块内 `catch` 先赋值 → 抛 `Cannot access 'lastError' before initialization`，把「管理令牌已失效（401）」降级成 JS 报错，导致带令牌但失效的站余额永远刷不出来（见 ManageAPI 仓同名改动）。
 
 - **0.12.2** —— 显示币种对齐网页端（母仓 `web/app.js:37-80`）。① 顶栏新增 `¥ CNY / $ USD` 分段开关（写 `settings.displayCurrency`），此前这个开关只藏在「基准价」页右上角。② 概览「站点速览」的余额改成 `dispAmount()`：站点原生币种先折人民币、再按显示币种出；此前是 `sym + fmtMoney()`，符号按站点币种拼、数字不折算，于是「秋」显示成 `$¥6.93`（同一站点的站点页却是 ¥46.20，网页端 ¥46.20），未探测的负数还会渲染成 `$¥-0.000`。③ 站点页余额/卡片/图表刻度、概览头条价格、总金额 KPI 及其副标题（另一个币种等值）全部跟随显示币种。④ 汇率统一走 `rateCny()`：真源 `settings.fx.rates.CNY`，`fxUsdCny` 只作镜像回退——此前站点页读的是另一个键。⑤ 自检 129 → 135 项，新增「显示币种口径」6 条断言（含"概览不得再用 `sym + fmtMoney`"）。
