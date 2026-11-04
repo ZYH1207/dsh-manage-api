@@ -1869,13 +1869,14 @@ try {
   if (noticeOk) ok('提示说清暂停停掉了哪些事（比价 / 决策 / 探针 / 同步）')
   else fail('暂停提示文案', '缺「暂停停掉什么」或「恢复后重新接什么」')
 
-  // 19px 见方、紧挨删除键 → 点错代价是全站停采或直接删站。统一放到 26px，删除再让开一点。
+  // 19px 见方、紧挨删除键 → 点错代价是全站停采或直接删站。放到 22px（26px 会挤掉站点名，
+  // 见下面 [3q/4] 那条），删除再让开一点。
   const hitOk =
-    /\.prov-card \.prov-head-right \.icon-btn\{width:26px;height:26px/.test(clientSrc) &&
-    /\.prov-card \.prov-head-right \.prov-del-icon\{margin-left:4px\}/.test(clientSrc) &&
+    /\.prov-card \.prov-head-right \.icon-btn\{width:22px;height:22px/.test(clientSrc) &&
+    /\.prov-card \.prov-head-right \.prov-del-icon\{margin-left:2px\}/.test(clientSrc) &&
     /\.prov-card \.icon-btn\.prov-pause\.is-off\{color:var\(--warn-strong\)/.test(clientSrc)
-  if (hitOk) ok('卡片右上按钮 26px 命中区 + 删除键让开一格 + 恢复态有警示底色')
-  else fail('按钮命中区', '缺 26px 命中区 / 删除让位 / 恢复态配色')
+  if (hitOk) ok('卡片右上按钮 22px 命中区 + 删除键让开一格 + 恢复态有警示底色')
+  else fail('按钮命中区', '缺 22px 命中区 / 删除让位 / 恢复态配色')
 } catch (err) {
   fail('暂停按钮', String(err && err.message ? err.message : err))
 }
@@ -1967,6 +1968,36 @@ try {
   else fail('配额读取', 'limit 0 可能被当成「没有配额」')
 } catch (err) {
   fail('免费页配额输入', String(err && err.message ? err.message : err))
+}
+
+console.log('\n[3q/4] 站点卡表头：按钮收紧、名字优先')
+try {
+  const clientSrc2 = await readFile(join(root, 'lib/client.js'), 'utf8')
+
+  // 26px 命中区在 347px 宽的卡上要吃掉 135px，站点名被挤成 0～7px（用户：一点都看不到了）。
+  // 折中成 22px + 2px 间距，右边整簇降到 ~107px。
+  const btnOk =
+    /\.prov-head-right \.icon-btn\{width:22px;height:22px/.test(clientSrc2) &&
+    /\.prov-head-right\{gap:2px\}/.test(clientSrc2) &&
+    !/\.prov-head-right \.icon-btn\{width:26px/.test(clientSrc2)
+  if (btnOk) ok('卡片右上三颗按钮收成 22px + 2px 间距，把宽度让给站点名')
+  else fail('卡片右上按钮', '还是 26px 宽命中区，或没有 2px 间距')
+
+  // 名字 flex:1 抢剩余空间，再给一个 4.2em 下限：徽标太多时宁可裁徽标，也不让名字只剩一个字。
+  const nameOk =
+    /\.prov-id\{flex:1 1 auto;min-width:0;overflow:hidden/.test(clientSrc2) &&
+    /\.prov-id b\{flex:1 1 auto;min-width:4\.2em/.test(clientSrc2)
+  if (nameOk) ok('站点名 flex:1 + 4.2em 下限：放不下时先裁徽标，名字至少留 4 个字的位置')
+  else fail('站点名优先级', '名字没有 flex:1 或没有最小宽度下限')
+
+  // 徽标不许抢空间，并且缩一点，347px 的卡上才放得下「类型 + 免费 N + 已暂停」三枚。
+  const badgeOk =
+    /\.prov-id>\.badge\{flex:none;font-size:10px/.test(clientSrc2) &&
+    /\.prov-id>\.login-dot,\.ma-root \.prov-card \.prov-id>\.prov-open\{flex:none\}/.test(clientSrc2)
+  if (badgeOk) ok('徽标 / 呼吸灯 / 外链都不参与抢宽度，徽标字号收到 10px')
+  else fail('徽标布局', '徽标还会跟名字抢宽度，或没缩小字号')
+} catch (err) {
+  fail('站点卡表头', String(err && err.message ? err.message : err))
 }
 
 // ── 结果 ────────────────────────────────────────────────────────────console.log('')
