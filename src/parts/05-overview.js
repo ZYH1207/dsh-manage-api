@@ -121,11 +121,18 @@ function OverviewStats(props) {
   // 以前主数字写死 ¥、副标题写死 $，切到美元后主副两行就自相矛盾。
   var usdShown = showUsd(settings)
   var balanceMain = totalCny === null ? '—' : dispMoney(totalCny, settings)
+  // 副标题必须带「余额截至哪天」：这些余额是逐站采集的快照，站点 Key 一过期就停在旧值，
+  // 只写覆盖数（9/16 个站）挡不住「这钱现在到底还在不在」的疑问。
+  // 不加括号串：卡片高度固定，两行放不下「（9/16 个站，按汇率折算 · 余额截至 …）」
+  var balanceAt = typeof monitorBalanceFetchedAt === 'function' ? monitorBalanceFetchedAt(monitor) : ''
+  var balanceAtText = typeof monitorShortAt === 'function' ? monitorShortAt(balanceAt) : ''
+  var coverageText = coverage.replace(/，$/, '')
+  var subParts = [coverageText, balanceAtText ? '余额截至 ' + balanceAtText : ''].filter(function (part) {
+    return !!part
+  })
   var balanceSub = totalCny === null
     ? '还没有余额数据'
-    : usdShown
-      ? '≈ ¥' + fmtAmount(totalCny) + '（' + coverage + '按汇率折算）'
-      : '≈ $' + fmtAmount(totalCny / fx) + '（' + coverage + '按汇率折算）'
+    : (usdShown ? '≈ ¥' + fmtAmount(totalCny) : '≈ $' + fmtAmount(totalCny / fx)) + ' · ' + subParts.join(' · ')
   // 顺序固定（用户 2026-11-02 指定）：站点 → 总金额 → 真实花费 → 模型供给 → 可横向比较
   return h(
     'div',
@@ -144,9 +151,11 @@ function OverviewStats(props) {
       k: '总金额',
       v: balanceMain,
       sub: balanceSub,
+      // 副标题现在带「9/16 个站 · 余额截至 11-02 06:02」，单行会被截断成「余额…」
+      wrap: true,
       ic: 'wallet',
       tint: 'tint-accent',
-      hint: '近 7 天采集到余额的站点合计（外币站按当前汇率折算）；没有采集记录的站不计入，副标题标了覆盖数',
+      hint: '近 7 天采集到余额的站点合计（外币站按当前汇率折算）；没有采集记录的站不计入，副标题标了覆盖数和余额快照时间——采集失败时这个数字会停在旧值',
     }),
     h(OverviewSpendCard, { settings: settings, data: props.spendData }),
     monitorKpiCard('ov-offers', {
@@ -184,7 +193,7 @@ function OverviewIssues(props) {
           'h3',
           { className: 'section-title' },
           h('span', { className: 's-icon' }, Icon('alert', { size: 14 })),
-          '需要关注（' + issues.length + ' 个站点）',
+          '需要关注（' + issues.length + ' 项）',
         )
 
   var rows =
@@ -203,7 +212,7 @@ function OverviewIssues(props) {
             'div',
             { key: 'iss' + i, className: 'notice' + (issue.severe ? ' danger' : '') },
             h('span', { className: 'name' }, issue.name),
-            h('span', { className: 'desc' }, issue.count + ' 个模型'),
+            h('span', { className: 'desc' }, issue.count + ' ' + (issue.unit || '个模型')),
             h('span', { className: 'grow' }),
             h('span', { className: 'desc' }, issue.reasonText),
           )
@@ -294,6 +303,26 @@ function OverviewView(props) {
     entry.reasonText = Object.keys(entry.reasons).join(' · ')
     issues.push(entry)
   })
+
+  // 采集失败（Key 过期 / 超时 / 403）也必须进「需要关注」：
+  // 余额和真实花费都靠这一轮采集，它一坏，概览上的钱数就停在旧值，用户只会觉得「数字不对」。
+  var failedRuns = typeof monitorFailedRuns === 'function' ? monitorFailedRuns(monitorData) : []
+  if (failedRuns.length > 0) {
+    var reasonBuckets = {}
+    failedRuns.forEach(function (run) {
+      var reason = String(run.error || '采集失败').split('：')[0].slice(0, 28)
+      reasonBuckets[reason] = (reasonBuckets[reason] || 0) + 1
+    })
+    issues.unshift({
+      name: '余额/账单采集失败',
+      count: failedRuns.length,
+      unit: '个站',
+      reasonText: Object.keys(reasonBuckets).map(function (reason) {
+        return reason + ' ×' + reasonBuckets[reason]
+      }).join(' · '),
+      severe: true,
+    })
+  }
 
   // 加载中 ≠ 没有站点：首答之前只给骨架，避免「从添加一个中转站开始」误导用户。
   var loading = (props && props.loading) || (props && props.api && props.api.loading)

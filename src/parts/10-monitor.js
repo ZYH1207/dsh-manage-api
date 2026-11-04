@@ -120,6 +120,45 @@ function monitorTimeOnly(ts) {
   return p(d.getHours()) + ':' + p(d.getMinutes())
 }
 
+/**
+ * 「11-02 06:02」：余额快照/账单的时间戳必须带日期。
+ * 只有 HH:mm 的话，三天前采到的旧值看起来和刚刚采到的没区别——用户就是这么被误导的。
+ */
+function monitorShortAt(ts) {
+  var t = monitorTs(ts)
+  if (!t) return ''
+  var d = new Date(t)
+  var p = function (v) { return v < 10 ? '0' + v : String(v) }
+  return p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes())
+}
+
+/** 余额快照最晚一次采集时刻：/api/monitor 里每站只有一条 balanceByProvider.at。 */
+function monitorBalanceFetchedAt(data) {
+  var rows = Array.isArray(data && data.balanceByProvider) ? data.balanceByProvider : []
+  var latest = ''
+  for (var i = 0; i < rows.length; i += 1) {
+    var at = String((rows[i] && rows[i].at) || '')
+    if (at > latest) latest = at
+  }
+  return latest
+}
+
+/** 最近一轮采集失败的站点（Key 过期 / 超时 / 403）：概览的「需要关注」要把它说清楚。 */
+function monitorFailedRuns(data) {
+  var runs = Array.isArray(data && data.runs) ? data.runs : []
+  var out = []
+  for (var i = 0; i < runs.length; i += 1) {
+    var run = runs[i]
+    if (!run || run.ok !== false) continue
+    out.push({
+      name: String(run.providerName || run.providerId || '未知站点'),
+      error: String(run.error || '采集失败'),
+      at: String(run.at || ''),
+    })
+  }
+  return out
+}
+
 /** 网页版 siteUnitPriceForTotal()：站点账单金额按「1 单位值多少人民币」换算，默认 1。 */
 function monitorUnitPrice(settings) {
   var n = monitorNum((settings || {}).defaultUnitPrice)
@@ -295,7 +334,12 @@ function monitorSpendKpi(data, settings, range, onRange) {
   var site = siteSpend[range] || null
   var siteCount = site ? monitorNum(site.providers) : null
   var hasSite = siteCount !== null && siteCount > 0
-  var actualCny = hasSite ? (monitorNum(site.actual) || 0) * monitorUnitPrice(settings) : null
+  // 「今天」的账单是按天采集的。采集没跑通时后端照样返回 actual: 0，
+  // 直接画成 ¥0.000 等于告诉用户「今天一分没花」——必须先确认数据到底拉没拉到。
+  var fetchedAt = range === 'today' ? monitorLatestSiteFetchedAt(data) : ''
+  var billKnown = range !== 'today' || !!fetchedAt || (monitorNum(site && site.requests) || 0) > 0
+  var failedCount = range === 'today' ? monitorFailedRuns(data).length : 0
+  var actualCny = hasSite && billKnown ? (monitorNum(site.actual) || 0) * monitorUnitPrice(settings) : null
 
   var label = '今天'
   MONITOR_SPEND_RANGES.forEach(function (item) { if (item.key === range) label = item.label })
@@ -309,29 +353,35 @@ function monitorSpendKpi(data, settings, range, onRange) {
 
   var asOf = ''
   if (range === 'today') {
-    var timeText = monitorTimeOnly(monitorLatestSiteFetchedAt(data))
+    // 带日期：账单可能是昨天甚至上周采到的，「截至 21:20」看不出这一点
+    var timeText = monitorShortAt(fetchedAt)
     if (timeText) asOf = '截至 ' + timeText
   }
   var truncated = range === 'today' && !!siteSpend.anyTruncated
   var sub = [
-    hasSite ? siteCount + ' 个站点账单' : '站点未提供账单接口或令牌无效',
+    !hasSite
+      ? '站点未提供账单接口或令牌无效'
+      : billKnown
+        ? siteCount + ' 个站点账单'
+        : '今天还没拉到站点账单',
     asOf,
     truncated ? '有明细未拉全' : '',
+    !billKnown && failedCount > 0 ? failedCount + ' 个站采集失败' : '',
   ].filter(function (part) { return !!part }).join(' · ')
 
   return {
     k: [h('span', { key: 'k-em', className: 'k-em' }, '真实花费'), ' · ' + label],
     v: [
-      hasSite
+      actualCny !== null
         ? h('b', { key: 'amount', className: 'spend-actual' }, monitorPriceText(actualCny))
-        : h('b', { key: 'amount', className: 'spend-actual spend-muted' }, '读不到账单'),
+        : h('b', { key: 'amount', className: 'spend-actual spend-muted' }, hasSite ? '未采集' : '读不到账单'),
       h('span', { key: 'range-row', className: 'spend-range-row' }, seg),
     ],
     sub: sub,
     wrap: true,
     ic: 'receipt',
     tint: 'tint-warn',
-    hint: '站点账单接口读到的真实扣费 | 按「默认充值汇率」换算成人民币 | 只有「今天」会标未拉全的明细 | 读不到账单时先检查站点令牌',
+    hint: '站点账单接口读到的真实扣费 | 按「默认充值汇率」换算成人民币 | 只有「今天」会标未拉全的明细 | 采集失败多数是站点 Key 过期，去站点页重新登录',
   }
 }
 
@@ -340,7 +390,8 @@ function monitorSpendKpi(data, settings, range, onRange) {
 /** 图表几何：和网页版 760×240 / 54 边距保持一致。 */
 var MONITOR_CHART_W = 760
 var MONITOR_CHART_H = 240
-var MONITOR_CHART_PAD_L = 54
+// 左边距 54 → 64：刻度改成按间隔定小数位后是「¥174.12」这种宽度，54 会把首位数字切掉。
+var MONITOR_CHART_PAD_L = 64
 var MONITOR_CHART_PAD_R = 54
 var MONITOR_CHART_PAD_T = 14
 var MONITOR_CHART_PAD_B = 26
@@ -360,10 +411,25 @@ function monitorChartPath(points) {
 }
 
 /**
+ * 轴刻度文字：小数位跟着刻度间隔走。
+ *
+ * 以前一律走 fmtAmount()，而它 ≥100 就四舍五入到整数——余额在 ¥172.7～¥174.1 之间
+ * 徘徊时，四个刻度全印成「¥174 / ¥174 / ¥173 / ¥173」，看着像刻度画错了。
+ * 现在按 step（相邻刻度差）定小数位，刻度之间一定能看出区别。
+ */
+function monitorAxisText(value, step, settings) {
+  var v = monitorNum(value)
+  if (v === null) return '—'
+  var s = Math.abs(monitorNum(step) || 0)
+  var digits = s >= 10 ? 0 : s >= 1 ? 1 : s >= 0.1 ? 2 : 3
+  return priceSym(settings) + v.toFixed(digits)
+}
+
+/**
  * 余额折线 + 各站花费堆叠柱。网页版 monitorChartSvg() 的 1:1 移植，只是返回字符串
  * （挂到 dangerouslySetInnerHTML 上）——170 行 SVG 用 h() 重写一遍可读性反而更差。
  *
- * options: { selected, providerIds, colorOf, seriesClassOf, fx }
+ * options: { selected, providerIds, colorOf, seriesClassOf, fx, settings }
  */
 function monitorChartSvg(balanceSeries, spendSeries, options) {
   var bal = Array.isArray(balanceSeries) ? balanceSeries : []
@@ -372,6 +438,7 @@ function monitorChartSvg(balanceSeries, spendSeries, options) {
   var selected = opt.selected || 'ALL'
   var providerIds = Array.isArray(opt.providerIds) ? opt.providerIds : []
   var fx = monitorNum(opt.fx) || MONITOR_FX_FALLBACK
+  var settings = opt.settings || {}
   var colorOf = typeof opt.colorOf === 'function'
     ? opt.colorOf
     : function () { return MONITOR_SERIES_COLORS[0] }
@@ -447,14 +514,16 @@ function monitorChartSvg(balanceSeries, spendSeries, options) {
     var y = padT + innerH * ratio
     parts.push('<line class="grid-line" x1="' + padL + '" y1="' + y.toFixed(1) + '" x2="' + (W - padR) + '" y2="' + y.toFixed(1) + '"/>')
     parts.push('<text class="axis-label" x="' + (padL - 8) + '" y="' + (y + 4).toFixed(1) + '" text-anchor="end">' +
-      monitorEsc(priceSym() + fmtAmount(dispPrice(max - (max - min) * ratio))) + '</text>')
+      monitorEsc(monitorAxisText(dispPrice(max - (max - min) * ratio, settings), dispPrice((max - min) / 3, settings), settings)) + '</text>')
     parts.push('<text class="axis-label" x="' + (W - padR + 8) + '" y="' + (y + 4).toFixed(1) + '" text-anchor="start">' +
-      monitorEsc(priceSym() + fmtAmount(dispPrice(spendMax * (1 - ratio)))) + '</text>')
+      monitorEsc(monitorAxisText(dispPrice(spendMax * (1 - ratio), settings), dispPrice(spendMax / 3, settings), settings)) + '</text>')
   })
 
   // 柱：全部站点时按站堆叠，选中单站时只有一根淡色柱
   for (i = 0; i < n; i += 1) {
-    var left = (x(i) - barW / 2).toFixed(1)
+    // 首/末日的柱子要夹在绘图区内：以前直接从 x(i)-barW/2 起画，第一根会把左边的
+    // 纵轴标签盖掉一半（「¥173.66」只剩「¥173.6」）。
+    var left = Math.min(Math.max(padL, x(i) - barW / 2), W - padR - barW).toFixed(1)
     if (isAll) {
       var stackRow = spend[i] || {}
       var cum = 0
@@ -554,6 +623,7 @@ function MonitorChartCard(props) {
   var n = Math.max(balanceSeries.length, spendSeries.length)
   var svg = monitorChartSvg(balanceSeries, spendSeries, {
     selected: selected, providerIds: chartProviders, colorOf: colorOf, seriesClassOf: seriesClassOf, fx: fx,
+    settings: props.settings || {},
   })
 
   var balAt = function (idx) {

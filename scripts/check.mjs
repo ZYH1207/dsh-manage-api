@@ -1479,6 +1479,55 @@ try {
   fail('比价表横向排布', String(err && err.message ? err.message : err))
 }
 
+console.log('\n[3j/4] 数据陈旧与采集失败要照实说（别把「没采到」画成「花了 0」）')
+try {
+  const clientSource = await readFile(join(root, 'lib', 'client.js'), 'utf8')
+  const monitorSource = await readFile(join(root, 'src/parts/10-monitor.js'), 'utf8')
+  const overviewSource = await readFile(join(root, 'src/parts/05-overview.js'), 'utf8')
+
+  // 刻度原来借 fmtAmount，≥100 一律取整 → 173~174 四条刻度印成一样的数。
+  if (/function monitorAxisText\(/.test(monitorSource) && /monitorAxisText\(dispPrice\(/.test(monitorSource)) {
+    ok('纵轴刻度按刻度间隔定小数位 — 以前借 fmtAmount，¥173.66 与 ¥173.19 都被取整成同一个数')
+  } else {
+    fail('纵轴刻度精度', 'monitorAxisText 不存在或刻度没用它')
+  }
+
+  // 首日柱子从 x(0)-barW/2 起画会盖住左轴标签。
+  if (/Math\.min\(Math\.max\(padL, x\(i\) - barW \/ 2\)/.test(monitorSource)) {
+    ok('柱子横向夹在绘图区内 — 首末两根不再盖住纵轴标签')
+  } else {
+    fail('柱子夹取', '没找到 Math.min(Math.max(padL, x(i) - barW / 2) …)')
+  }
+
+  // 账单没拉到时必须说「未采集 / 读不到账单」，不能把 actual=0 当今天花了 0。
+  if (/billKnown/.test(monitorSource) && /'未采集'|未采集/.test(monitorSource) && /今天还没拉到站点账单/.test(monitorSource)) {
+    ok('真实花费区分「未采集」与「真的是 0」 — 站点 Key 过期时不再显示 ¥0.000')
+  } else {
+    fail('真实花费可辨识', 'monitorSpendKpi 里没找到 billKnown / 未采集 / 采集失败提示')
+  }
+
+  if (/function monitorBalanceFetchedAt\(/.test(monitorSource) && /余额截至 /.test(overviewSource)) {
+    ok('总金额副标带「余额截至 …」 — 采集失败时用户能看出这个数是旧的')
+  } else {
+    fail('总金额副标时间', '缺 monitorBalanceFetchedAt 或「余额截至」文案')
+  }
+
+  if (/function monitorFailedRuns\(/.test(monitorSource) && /余额\/账单采集失败/.test(overviewSource)) {
+    ok('「需要关注」列出采集失败的站点数 — 采集整轮失败时首页第一条就是这个')
+  } else {
+    fail('采集失败进需要关注', '缺 monitorFailedRuns 或对应条目')
+  }
+
+  // 主题的 .stat .sub{white-space:nowrap} 比 .sub--wrap 更具体，副标会被截断。
+  if (/\.ma-root \.stat \.sub\.sub--wrap\{white-space:normal/.test(clientSource)) {
+    ok('副标能换行（提权覆盖 .stat .sub 的 nowrap）')
+  } else {
+    fail('副标换行', '缺 .ma-root .stat .sub.sub--wrap 覆盖规则')
+  }
+} catch (err) {
+  fail('数据陈旧与采集失败', String(err && err.message ? err.message : err))
+}
+
 console.log('\n[2d3] 决策数据只拉一个字段（不再为了几 KB 搬整份 state）')
 try {
   const routesSrc = await readFile(join(root, 'lib/routes.js'), 'utf8')
