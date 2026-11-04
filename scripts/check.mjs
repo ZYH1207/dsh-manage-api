@@ -1567,6 +1567,86 @@ try {
   fail('决策数据只拉一个字段', String(err && err.message ? err.message : err))
 }
 
+console.log('\n[3k/4] 站点卡与网页端对齐（弹窗 / 呼吸灯 / 拖动 / 分组配色 / 令牌）')
+try {
+  const monitorSrc = await readFile(join(root, 'src/parts/10-monitor.js'), 'utf8')
+
+  // 呼吸灯：四档状态灯照抄网页版 loginLightDot
+  if (/function monitorLoginDot\(/.test(monitorSrc) && /dot login-dot /.test(monitorSrc)) {
+    ok('站点卡头部是四档呼吸灯 — 未填 / 登录态 / 已失效 / 非登录态各一色，和网页端同款')
+  } else {
+    fail('呼吸灯', '缺 monitorLoginDot 或 login-dot class')
+  }
+
+  // 排序：手柄拖动取代 ↑↓，落库走整份 ids
+  const dragOk =
+    /className: 'prov-pri'/.test(monitorSrc) &&
+    /ctx\.startDrag\(id\)/.test(monitorSrc) &&
+    /ctx\.dropOn\(id\)/.test(monitorSrc) &&
+    /'\/api\/providers\/reorder'/.test(monitorSrc) &&
+    /drop-before/.test(monitorSrc) && /drop-after/.test(monitorSrc)
+  if (dragOk) ok('拖动排序：按住手柄拖卡片，放下时 POST /api/providers/reorder（↑↓ 只留作键盘替代）')
+  else fail('拖动排序', '缺 prov-pri / startDrag / dropOn / reorder 或放置线 class')
+
+  // 弹窗：单例、Esc 可关、语义化
+  const modalOk =
+    /function MonitorSiteModal\(/.test(monitorSrc) &&
+    /role: 'dialog'/.test(monitorSrc) &&
+    /'aria-modal': 'true'/.test(monitorSrc) &&
+    /event\.key === 'Escape'/.test(monitorSrc) &&
+    /className: 'modal-backdrop'/.test(monitorSrc)
+  if (modalOk) ok('站点详情改成网页端同款弹窗（role=dialog + aria-modal + Esc / 点遮罩关闭）')
+  else fail('站点弹窗', '缺 MonitorSiteModal / dialog 语义 / Esc / 遮罩')
+
+  // 卡片里不该再留着内联窗格（四个窗格搬进弹窗后只剩 openModal）
+  if (!/ctx\.togglePane\(/.test(monitorSrc) && !/var panePair = React\.useState\(\{\}\)/.test(monitorSrc)) {
+    ok('四个内联窗格已整体搬走 — 卡片里不再展开 Key / 倍率 / 登录 / 分组表单')
+  } else {
+    fail('内联窗格残留', '还有 ctx.togglePane 或 panePair 状态')
+  }
+
+  // 令牌格必须有填写/更换入口（网页版 [data-act=set-admin-token]）
+  if (/openModal\(id, 'token'\)/.test(monitorSrc) && /'更换' : '填写'/.test(monitorSrc)) {
+    ok('令牌格带「填写 / 更换」按钮 — 没填令牌的站也能直接在卡片上补')
+  } else {
+    fail('令牌按钮', '缺 openModal(id, \'token\') 或「更换/填写」文案')
+  }
+
+  // 编辑入口 + 站点信息四栏
+  const formOk =
+    /openModal\(id, 'settings'\)/.test(monitorSrc) &&
+    /function MonitorSiteForm\(/.test(monitorSrc) &&
+    /name: String\(name \|\| ''\)\.trim\(\)/.test(monitorSrc) &&
+    /baseUrl: String\(base \|\| ''\)\.trim\(\)/.test(monitorSrc)
+  if (formOk) ok('编辑按钮打开「站点信息」（名称 / 网站地址 / API 端点 / 备注）')
+  else fail('站点编辑', '缺 prov-edit 入口或 MonitorSiteForm 的四个字段')
+
+  // 分组胶囊配色照网页版 vendorChipClass
+  const chipOk =
+    /function monitorVendorChip\(/.test(monitorSrc) &&
+    /function monitorGroupChipClass\(/.test(monitorSrc) &&
+    /vchip-/.test(monitorSrc) &&
+    /chipClass: monitorGroupChipClass\(stt\.offers\)/.test(monitorSrc)
+  if (chipOk) ok('分组胶囊按模型系列上色（vchip-cn / vchip-openai …），倍率沿用 ratio-tone')
+  else fail('分组配色', '缺 monitorVendorChip / monitorGroupChipClass / chipClass 接线')
+
+  // Key 面板要能新增（网页版 [data-pane=keys] 的添加表单）
+  if (/writeOp\('POST', '\/api\/credentials'/.test(monitorSrc) && /MonitorKeysPane/.test(monitorSrc)) {
+    ok('密钥弹窗能新增 Key（POST /api/credentials，标签 / 密钥 / 分组）')
+  } else {
+    fail('新增 Key', '缺 MonitorKeysPane 或 POST /api/credentials')
+  }
+
+  // 令牌保存后自动识别系别（与网页版 set-admin-token 一致）
+  if (/\/detect-kind'/.test(monitorSrc) && /KIND_LABEL/.test(monitorSrc)) {
+    ok('保存令牌后自动 detect-kind — 省掉「填完还得再点一次识别」')
+  } else {
+    fail('令牌后识别', '缺 detect-kind 调用或 KIND_LABEL 回显')
+  }
+} catch (err) {
+  fail('站点卡与网页端对齐', String(err && err.message ? err.message : err))
+}
+
 // ── 结果 ────────────────────────────────────────────────────────────console.log('')
 if (failures.length) {
   console.error(`✗ ${failures.length} 项失败：`)

@@ -1171,7 +1171,7 @@ function MonitorGroupPickPane(props) {
           h('div', { style: { display: 'flex', gap: '8px', marginTop: '8px', alignItems: 'center' } },
             h('span', { className: 'hint', style: { margin: 0 } }, '选中的分组会记在这把 Key 上，下次不用再选'),
             h('span', { className: 'grow' }),
-            h('button', { type: 'button', className: 'ghost tiny', onClick: function () { ctx.togglePane(providerId, 'pick') } }, '取消'),
+            h('button', { type: 'button', className: 'ghost tiny', onClick: function () { ctx.closeModal() } }, '取消'),
             h('button', { type: 'button', className: 'primary', disabled: busy || !selected, onClick: apply }, busy ? '应用中…' : '应用倍率')),
         ]
       : null,
@@ -1185,11 +1185,432 @@ function MonitorGroupPickPane(props) {
 
 // ── 站点卡（1:1 照 providersHtml）───────────────────────────────
 
+/**
+ * 站点登录态呼吸灯（照抄网页版 loginLightDot）：绿=账号密码登录的令牌且还有效；
+ * 黄=填了令牌但不是登录态（手动贴的 / 登录令牌已失效）；红=没填，余额/公告/分组识别全哑。
+ * 颜色语义和网页版完全一致，别在这里另发明一档。
+ */
+function monitorLoginDot(p) {
+  var cls = ''
+  var title = ''
+  if (!p.hasAdminToken) {
+    cls = 'red'
+    title = '未填站点令牌：余额、公告、分组识别、用量核对都不可用'
+  } else if (p.adminTokenSource === 'login' && p.tokenStatus !== 'invalid') {
+    cls = 'green'
+    title = '登录态有效：账号密码登录的令牌，过期会自动续期'
+  } else if (p.tokenStatus === 'invalid') {
+    cls = 'yellow'
+    title = '令牌已失效：余额、公告、分组识别暂时不可用，请重新登录或填入新令牌'
+  } else {
+    cls = 'yellow'
+    title = '已填站点令牌（非登录态）：功能可用，但不会自动续期'
+  }
+  return h('span', { className: 'dot login-dot ' + cls, title: title })
+}
+
+/** 国产厂商前缀（与网页版 free-relay.js CN_PREFIXES 同表） */
+var MONITOR_CN_PREFIXES = {
+  deepseek: 1, glm: 1, chatglm: 1, qwen: 1, kimi: 1, moonshot: 1, doubao: 1,
+  hunyuan: 1, ernie: 1, minimax: 1, abab: 1, spark: 1, yi: 1, k3: 1,
+}
+var MONITOR_OVERSEAS_CHIP = {
+  gpt: 'vchip-openai', o1: 'vchip-openai', o3: 'vchip-openai', o4: 'vchip-openai',
+  codex: 'vchip-openai', claude: 'vchip-anthropic', gemini: 'vchip-google',
+}
+
+/** 模型名 → 厂商胶囊色：国产统一蓝、海外主流各一色、认不出就中性（不猜） */
+function monitorVendorChip(modelName) {
+  var first = String(modelName || '').toLowerCase().split(/[-_./:]/)[0]
+  if (!first) return ''
+  if (MONITOR_CN_PREFIXES[first]) return 'vchip-cn'
+  if (MONITOR_OVERSEAS_CHIP[first]) return MONITOR_OVERSEAS_CHIP[first]
+  if (first.indexOf('0') < 0 && first.indexOf('1') < 0 && first.indexOf('2') < 0 && first.indexOf('3') < 0 &&
+    first.indexOf('4') < 0 && first.indexOf('5') < 0 && first.indexOf('6') < 0 && first.indexOf('7') < 0 &&
+    first.indexOf('8') < 0 && first.indexOf('9') < 0) return ''
+  var stem = (first.match(/^[a-z]+/) || [''])[0]
+  if (!stem) return ''
+  if (MONITOR_CN_PREFIXES[stem]) return 'vchip-cn'
+  return MONITOR_OVERSEAS_CHIP[stem] || ''
+}
+
+/**
+ * 站点 × 分组 → 胶囊色（1:1 照网页版 groupChipClass）：
+ * 整组免费=免费紫；剩下全是国产=蓝；恰好一家海外厂=该厂色；混厂商=中性灰。
+ * 「免费」是展示层近似（倍率 0 或手填双零价），权威判定在 daemon。
+ */
+function monitorGroupChipClass(offers) {
+  if (!Array.isArray(offers) || offers.length === 0) return ''
+  var isFree = function (o) {
+    return o.pricingMode === 'manual'
+      ? Number(o.inPrice) === 0 && Number(o.outPrice) === 0
+      : Number(o.ratio) === 0
+  }
+  var allFree = true
+  for (var i = 0; i < offers.length; i += 1) {
+    if (!isFree(offers[i])) { allFree = false; break }
+  }
+  if (allFree) return 'vchip-free'
+  var chips = {}
+  var count = 0
+  for (var j = 0; j < offers.length; j += 1) {
+    var cls = monitorVendorChip(offers[j].modelKey || offers[j].upstreamName)
+    if (cls && !chips[cls]) { chips[cls] = 1; count += 1 }
+  }
+  if (count === 0) return ''
+  if (count === 1) return Object.keys(chips)[0]
+  return ''
+}
+
+/** 倍率数字的颜色档位（与网页版 ratioToneClass 同口径：只有加价才上色） */
+function monitorRatioTone(rate) {
+  var n = Number(rate)
+  if (!isFinite(n)) return ''
+  if (n > 2) return 'bad'
+  if (n > 1.2) return 'warn'
+  return ''
+}
+
+/** 分组倍率统计：从本站供给聚合（数量 / 统一倍率 / 混合 / 站点值 / 自定义 / 胶囊色） */
+function monitorGroupStatsOf(offers, providerId) {
+  var list = Array.isArray(offers) ? offers : []
+  var byKey = {}
+  var order = []
+  for (var oi = 0; oi < list.length; oi++) {
+    var of = list[oi]
+    if (!of || of.providerId !== providerId) continue
+    var gname = of.group || ''
+    var gst = byKey[gname]
+    if (!gst) { gst = byKey[gname] = { name: gname, count: 0, ratios: {}, siteRatios: {}, custom: false, offers: [] }; order.push(gname) }
+    gst.count += 1
+    gst.offers.push(of)
+    if (of.ratio !== null && of.ratio !== undefined) gst.ratios[String(of.ratio)] = true
+    if (of.siteRatio !== null && of.siteRatio !== undefined) gst.siteRatios[String(of.siteRatio)] = true
+    if (of.ratioSource === 'custom') gst.custom = true
+  }
+  var out = []
+  for (var i = 0; i < order.length; i++) {
+    var stt = byKey[order[i]]
+    var ratioKeys = Object.keys(stt.ratios)
+    var siteKeys = Object.keys(stt.siteRatios)
+    out.push({
+      name: stt.name,
+      count: stt.count,
+      uniform: ratioKeys.length === 1 ? ratioKeys[0] : '',
+      mixed: ratioKeys.length > 1,
+      siteRatio: siteKeys.length === 1 ? siteKeys[0] : '',
+      custom: stt.custom,
+      chipClass: monitorGroupChipClass(stt.offers),
+    })
+  }
+  return out
+}
+
+// ── 站点弹窗（照网页版 #prov-modal：卡片只留摘要，细活都进这个弹窗）────
+var MONITOR_MODAL_TITLES = {
+  keys: '密钥', rates: '分组倍率', usage: '用量核对',
+  settings: '编辑', token: '站点令牌', login: '账号登录', pick: '应用分组',
+}
+
+function MonitorSiteModal(props) {
+  var view = props.view
+  var ctx = props.ctx
+  var pane = props.pane
+  var p = view.provider
+  var title = (p.name || p.id) + ' · ' + (MONITOR_MODAL_TITLES[pane] || '详情')
+
+  // Esc 关闭：弹窗是「浮在整页之上」的一层，键盘用户必须能一键退出。
+  React.useEffect(function () {
+    var doc = currentDoc()
+    if (!doc) return
+    function onKey(event) {
+      if (event.key === 'Escape') {
+        event.stopPropagation()
+        ctx.closeModal()
+      }
+    }
+    doc.addEventListener('keydown', onKey)
+    return function () { doc.removeEventListener('keydown', onKey) }
+  }, [])
+
+  var body = null
+  if (pane === 'keys') body = h(MonitorKeysPane, { view: view, ctx: ctx })
+  else if (pane === 'rates') body = h(MonitorRatesPane, { view: view, ctx: ctx })
+  else if (pane === 'usage') body = h(MonitorUsagePane, { view: view, ctx: ctx })
+  else if (pane === 'settings') body = h(MonitorSiteForm, { view: view, ctx: ctx })
+  else if (pane === 'token') body = h(MonitorTokenForm, { view: view, ctx: ctx })
+  else if (pane === 'login') body = h(MonitorLoginForm, { providerId: p.id, name: p.name || p.id, ctx: ctx })
+  else if (pane === 'pick') body = h(MonitorGroupPickPane, { providerId: p.id, name: p.name || p.id, ctx: ctx })
+
+  return h('div', { className: 'modal', 'data-pane': pane, role: 'dialog', 'aria-modal': 'true', 'aria-label': title },
+    h('div', { className: 'modal-backdrop', onClick: function () { ctx.closeModal() } }),
+    h('div', { className: 'modal-panel' },
+      h('div', { className: 'modal-head' },
+        h('h3', null, title),
+        h('button', {
+          type: 'button', className: 'icon-btn', title: '关闭（Esc）', 'aria-label': '关闭',
+          onClick: function () { ctx.closeModal() },
+        }, Icon('x', { size: 14 }))),
+      h('div', { className: 'modal-body' }, body)))
+}
+
+/** 弹窗用的表单输入（受控），统一样式：label + input 一行。 */
+function monitorField(label, child, hint) {
+  return h('div', { className: 'detail-line', style: { display: 'block', marginBottom: '10px' } },
+    h('div', { className: 'dim', style: { marginBottom: '4px' } }, label),
+    child,
+    hint ? h('div', { className: 'hint', style: { margin: '4px 0 0' } }, hint) : null)
+}
+
+/** 密钥 pane：看现有 Key + 添加 Key（网页版同款：标签 / 密钥 / 分组） */
+function MonitorKeysPane(props) {
+  var view = props.view
+  var ctx = props.ctx
+  var id = view.provider.id
+  var list = Array.isArray(view.credentials) ? view.credentials : []
+  var labelPair = React.useState('')
+  var secretPair = React.useState('')
+  var groupPair = React.useState('')
+  var busyPair = React.useState(false)
+  var errPair = React.useState('')
+  var label = labelPair[0]
+  var secret = secretPair[0]
+  var group = groupPair[0]
+  var busy = busyPair[0]
+  var err = errPair[0]
+
+  function add() {
+    if (busy) return
+    if (!String(secret || '').trim()) { errPair[1]('密钥不能为空'); return }
+    errPair[1]('')
+    busyPair[1](true)
+    writeOp('POST', '/api/credentials', {
+      providerId: id,
+      label: String(label || '').trim() || undefined,
+      secret: String(secret || '').trim(),
+      group: String(group || '').trim() || undefined,
+    }).then(function (res) {
+      busyPair[1](false)
+      if (!res || res.ok === false) {
+        errPair[1]('添加失败：' + ((res && (res.error || ('HTTP ' + res.status))) || '未知错误'))
+        return
+      }
+      secretPair[1]('')
+      ctx.notify('Key 已添加')
+      if (typeof ctx.reload === 'function') ctx.reload()
+    }).catch(function (error) {
+      busyPair[1](false)
+      errPair[1]('添加失败：' + ((error && error.message) || String(error)))
+    })
+  }
+
+  return h('div', { className: 'prov-detail', 'data-pane': 'keys' },
+    h('h4', null, '已有 Key · ' + list.length + ' 把'),
+    list.length === 0
+      ? h('p', { className: 'dim' }, '这个站还没有 Key。')
+      : h('div', { className: 'keylist' }, list.map(function (c) {
+          return h('div', { key: c.id, className: 'detail-line', style: { display: 'flex', alignItems: 'center', gap: '8px' } },
+            h('b', null, c.label || '默认'),
+            h('span', { className: 'dim' }, '尾号 ' + (c.tail || '----')),
+            c.group ? h('span', { className: 'dim', title: c.group }, '· ' + c.group) : null,
+            h('button', {
+              type: 'button', className: 'ghost tiny', style: { marginLeft: 'auto' }, title: '删除这把 Key',
+              onClick: function () {
+                var ask = typeof window !== 'undefined' && window.confirm ? window.confirm : null
+                if (ask && !ask('删除 Key「' + (c.label || '默认') + '」？对应的模型供给会一起消失。')) return
+                ctx.run('delkey:' + c.id, 'Key 已删除', function () {
+                  return writeOp('DELETE', '/api/credentials/' + encodeURIComponent(c.id))
+                })
+              },
+            }, '删除'))
+        })),
+    h('h4', null, '添加 Key'),
+    monitorField('标签', h('input', {
+      type: 'text', placeholder: '例如：主账号 / 测试', value: label, disabled: busy,
+      onChange: function (event) { labelPair[1](event.target.value) },
+    })),
+    monitorField('密钥', h('input', {
+      type: 'password', placeholder: '站点后台里生成的那串 sk-…', value: secret, disabled: busy,
+      onChange: function (event) { secretPair[1](event.target.value) },
+      onKeyDown: function (event) { if (event.key === 'Enter') add() },
+    })),
+    monitorField('分组（可空）', h('input', {
+      type: 'text', placeholder: '这串 Key 实际购买的分组', value: group, disabled: busy,
+      onChange: function (event) { groupPair[1](event.target.value) },
+    })),
+    err ? h('p', { className: 'hint', style: { color: 'var(--warn, #b45309)' } }, err) : null,
+    h('button', { type: 'button', className: 'primary tiny', disabled: busy, onClick: add },
+      busy ? '添加中…' : '添加这把 Key'))
+}
+
+/** 分组倍率 pane：站点公布倍率 + 自定义倍率输入 + 全部恢复 */
+function MonitorRatesPane(props) {
+  var view = props.view
+  var ctx = props.ctx
+  var id = view.provider.id
+  var stats = monitorGroupStatsOf(ctx.offers || [], id)
+  return h('div', { className: 'prov-detail', 'data-pane': 'rates' },
+    h('div', { className: 'prov-groups' },
+      h('div', { className: 'k' }, '改输入框 = 自定义倍率，站点原始值不受影响'),
+      stats.length === 0
+        ? h('span', { className: 'hint', style: { margin: 0 } }, '还没同步模型，读不到分组倍率。')
+        : stats.map(function (st) { return monitorGroupRow(st, id, ctx) }),
+      h('div', { style: { marginTop: '8px', display: 'flex', gap: '8px' } },
+        h('button', {
+          type: 'button', className: 'ghost tiny', disabled: ctx.busy !== '',
+          title: '把这个站所有自定义倍率改回站点公布的值',
+          onClick: function () {
+            var ask = typeof window !== 'undefined' && window.confirm ? window.confirm : null
+            if (ask && !ask('把这个站所有自定义倍率改回站点公布的值？')) return
+            ctx.run('restore:' + id, '已全部恢复为站点值', function () {
+              return writeOp('POST', '/api/providers/' + encodeURIComponent(id) + '/restore-ratio', {})
+            })
+          },
+        }, '全部恢复为站点值'))))
+}
+
+/** 用量核对 pane：把 daemon 侧对账结果摊开（只读 + 重跑一次） */
+function MonitorUsagePane(props) {
+  var view = props.view
+  var ctx = props.ctx
+  var id = view.provider.id
+  var usage = view.usage || {}
+  var checkedAt = usage.checkedAt || ''
+  var rows = [
+    ['站点侧用量', usage.siteTokens === undefined || usage.siteTokens === null ? '未核对' : monitorTokens(usage.siteTokens)],
+    ['本地记录用量', usage.localTokens === undefined || usage.localTokens === null ? '未核对' : monitorTokens(usage.localTokens)],
+    ['差额', usage.diffTokens === undefined || usage.diffTokens === null ? '—' : monitorTokens(usage.diffTokens)],
+    ['核对时间', checkedAt ? monitorStamp(checkedAt) : '还没核对过'],
+  ]
+  return h('div', { className: 'prov-detail', 'data-pane': 'usage' },
+    h('h4', null, '用量核对'),
+    usage.error ? h('p', { className: 'hint' }, '上次核对失败：' + String(usage.error)) : null,
+    h('div', null, rows.map(function (row) {
+      return h('div', { key: 'u' + row[0], className: 'detail-line' },
+        h('span', { className: 'dim' }, row[0]), h('b', null, row[1]))
+    })),
+    h('button', {
+      type: 'button', className: 'primary tiny', disabled: String(ctx.busy || '').indexOf(id) >= 0,
+      title: '让 daemon 去站点核对一次用量',
+      onClick: function () {
+        ctx.run('usage:' + id, '已核对「' + (view.provider.name || id) + '」的用量', function () {
+          return writeOp('POST', '/api/providers/' + encodeURIComponent(id) + '/usage-check', {})
+        })
+      },
+    }, '重新核对'))
+}
+
+/** 编辑 pane：名称 / 网站地址 / API 端点 / 备注（网页版 [data-pane=settings] 同款四栏） */
+function MonitorSiteForm(props) {
+  var view = props.view
+  var ctx = props.ctx
+  var p = view.provider
+  var id = p.id
+  var namePair = React.useState(p.name || '')
+  var sitePair = React.useState(p.siteUrl || '')
+  var basePair = React.useState(p.baseUrl || '')
+  var notePair = React.useState(p.note || '')
+  var errPair = React.useState('')
+  var busyPair = React.useState(false)
+  var name = namePair[0]
+  var site = sitePair[0]
+  var base = basePair[0]
+  var note = notePair[0]
+  var busy = busyPair[0]
+
+  function save() {
+    if (busy) return
+    if (!String(name || '').trim()) { errPair[1]('名称不能为空'); return }
+    errPair[1]('')
+    busyPair[1](true)
+    writeOp('PATCH', '/api/providers/' + encodeURIComponent(id), {
+      name: String(name || '').trim(),
+      siteUrl: String(site || '').trim(),
+      baseUrl: String(base || '').trim(),
+      note: String(note || '').trim(),
+    }).then(function (res) {
+      busyPair[1](false)
+      if (!res || res.ok === false) {
+        errPair[1]('保存失败：' + ((res && (res.error || ('HTTP ' + res.status))) || '未知错误'))
+        return
+      }
+      ctx.notify('站点信息已保存')
+      if (typeof ctx.reload === 'function') ctx.reload()
+    }).catch(function (error) {
+      busyPair[1](false)
+      errPair[1]('保存失败：' + ((error && error.message) || String(error)))
+    })
+  }
+
+  return h('div', { className: 'prov-detail', 'data-pane': 'settings' },
+    h('h4', null, '站点信息'),
+    monitorField('名称', h('input', { type: 'text', value: name, disabled: busy, onChange: function (e) { namePair[1](e.target.value) } })),
+    monitorField('网站地址', h('input', { type: 'text', placeholder: 'https://站点首页', value: site, disabled: busy, onChange: function (e) { sitePair[1](e.target.value) } })),
+    monitorField('API 端点', h('input', { type: 'text', placeholder: 'https://站点/v1', value: base, disabled: busy, onChange: function (e) { basePair[1](e.target.value) } })),
+    monitorField('备注', h('input', { type: 'text', placeholder: '给自己看的', value: note, disabled: busy, onChange: function (e) { notePair[1](e.target.value) } })),
+    errPair[0] ? h('p', { className: 'hint', style: { color: 'var(--warn, #b45309)' } }, errPair[0]) : null,
+    h('button', { type: 'button', className: 'primary tiny', disabled: busy, onClick: save }, busy ? '保存中…' : '保存'))
+}
+
+/** 令牌 pane：填/换站点后台令牌（PATCH adminToken → 自动 detect-kind，与网页版一致） */
+function MonitorTokenForm(props) {
+  var view = props.view
+  var ctx = props.ctx
+  var p = view.provider
+  var id = p.id
+  var valuePair = React.useState('')
+  var busyPair = React.useState(false)
+  var errPair = React.useState('')
+  var value = valuePair[0]
+  var busy = busyPair[0]
+
+  function save() {
+    if (busy) return
+    var raw = String(value || '').trim()
+    if (!raw) { errPair[1]('令牌不能为空'); return }
+    errPair[1]('')
+    busyPair[1](true)
+    writeOp('PATCH', '/api/providers/' + encodeURIComponent(id), { adminToken: raw }).then(function (res) {
+      if (!res || res.ok === false) {
+        busyPair[1](false)
+        errPair[1]('保存失败：' + ((res && (res.error || ('HTTP ' + res.status))) || '未知错误'))
+        return null
+      }
+      valuePair[1]('')
+      // 令牌一落库就让 daemon 识别系别：识别不出来时余额/分组倍率还是读不到。
+      return writeOp('POST', '/api/providers/' + encodeURIComponent(id) + '/detect-kind', {}).then(function (kindRes) {
+        busyPair[1](false)
+        var kind = kindRes && kindRes.body && kindRes.body.kind
+        ctx.notify(kind ? '令牌已保存 · 识别为 ' + (KIND_LABEL[kind] || kind) : '令牌已保存')
+        if (typeof ctx.reload === 'function') ctx.reload()
+        return null
+      })
+    }).catch(function (error) {
+      busyPair[1](false)
+      errPair[1]('保存失败：' + ((error && error.message) || String(error)))
+    })
+  }
+
+  return h('div', { className: 'prov-detail', 'data-pane': 'token' },
+    h('h4', null, '站点后台令牌'),
+    h('p', { className: 'dim' },
+      p.hasAdminToken
+        ? '当前已填，尾号 ' + String(p.adminTokenTail || '----') + '。填新的会整串替换。'
+        : '还没填。填上才能读余额、公告、分组倍率和用量。'),
+    monitorField('令牌', h('input', {
+      type: 'password', placeholder: '站点后台 → 设置 → 令牌 / Access Token', value: value, disabled: busy,
+      onChange: function (event) { valuePair[1](event.target.value) },
+      onKeyDown: function (event) { if (event.key === 'Enter') save() },
+    }), '保存后会自动识别站点系别；改完余额和倍率立刻能读到。'),
+    errPair[0] ? h('p', { className: 'hint', style: { color: 'var(--warn, #b45309)' } }, errPair[0]) : null,
+    h('button', { type: 'button', className: 'primary tiny', disabled: busy, onClick: save }, busy ? '保存中…' : '保存令牌'))
+}
+
 function monitorSiteCard(view, ctx) {
   var p = view.provider
   var id = p.id
   var name = p.name || p.id
-  var pane = ctx.panes[id] || ''
+  var modalPane = ctx.modal && ctx.modal.id === id ? ctx.modal.pane : ''
   var expanded = !!ctx.groupOpen[id]
   var groups = view.groups || []
   var moreGroups = Math.max(0, groups.length - 6)
@@ -1243,87 +1664,34 @@ function monitorSiteCard(view, ctx) {
       : h('span', { className: 'badge' }, '未填')
 
   // 分组倍率统计：从本站供给聚合（数量 / 统一倍率 / 混合 / 站点值 / 自定义）
-  var groupStats = []
-  {
-    var byKey = {}
-    var allOffers = ctx.offers || []
-    for (var oi = 0; oi < allOffers.length; oi++) {
-      var of = allOffers[oi]
-      if (!of || of.providerId !== id) continue
-      var gname = of.group || ''
-      var gst = byKey[gname]
-      if (!gst) { gst = byKey[gname] = { name: gname, count: 0, ratios: {}, siteRatios: {}, custom: false } }
-      gst.count += 1
-      if (of.ratio !== null && of.ratio !== undefined) gst.ratios[String(of.ratio)] = true
-      if (of.siteRatio !== null && of.siteRatio !== undefined) gst.siteRatios[String(of.siteRatio)] = true
-      if (of.ratioSource === 'custom') gst.custom = true
-    }
-    for (var gk in byKey) {
-      if (Object.prototype.hasOwnProperty.call(byKey, gk)) {
-        var stt = byKey[gk]
-        var ratioKeys = Object.keys(stt.ratios)
-        var siteKeys = Object.keys(stt.siteRatios)
-        groupStats.push({
-          name: stt.name,
-          count: stt.count,
-          uniform: ratioKeys.length === 1 ? ratioKeys[0] : '',
-          mixed: ratioKeys.length > 1,
-          siteRatio: siteKeys.length === 1 ? siteKeys[0] : '',
-          custom: stt.custom,
-        })
-      }
-    }
-  }
+  var groupStats = monitorGroupStatsOf(ctx.offers || [], id)
 
-  var keyPane = pane === 'keys' ? h('div', { className: 'prov-detail', 'data-pane': 'keys' },
-    h('div', { className: 'keylist' }, view.credentials.length === 0
-      ? h('div', { className: 'detail-line dim' }, '这个站还没有 Key。')
-      : view.credentials.map(function (c) {
-          return h('div', { key: c.id, className: 'detail-line', style: { display: 'flex', alignItems: 'center', gap: '8px' } },
-            h('b', null, c.label || '默认'),
-            h('span', { className: 'dim' }, '尾号 ' + (c.tail || '----')),
-            c.group ? h('span', { className: 'dim', title: c.group }, '· ' + c.group) : null,
-            h('button', {
-              type: 'button', className: 'ghost tiny', style: { marginLeft: 'auto' }, title: '删除这把 Key',
-              onClick: function () {
-                confirmThen('删除 Key「' + (c.label || '默认') + '」？对应的模型供给会一起消失。', 'Key 已删除', function () {
-                  return writeOp('DELETE', '/api/credentials/' + encodeURIComponent(c.id))
-                })
-              },
-            }, '删除'))
-        }))) : null
 
-  var ratePane = pane === 'rates' ? h('div', { className: 'prov-detail', 'data-pane': 'rates' },
-    h('div', { className: 'prov-groups' },
-      h('div', { className: 'k' }, '分组倍率（改输入框 = 自定义倍率，站点原始值不受影响）'),
-      groupStats.length === 0
-        ? h('span', { className: 'hint', style: { margin: 0 } }, '还没同步模型，读不到分组倍率。')
-        : groupStats.map(function (st) { return monitorGroupRow(st, id, ctx) }),
-      h('div', { style: { marginTop: '8px', display: 'flex', gap: '8px' } },
-        h('button', {
-          type: 'button', className: 'ghost tiny', disabled: ctx.busy !== '',
-          title: '把这个站所有自定义倍率改回站点公布的值',
-          onClick: function () {
-            confirmThen('把这个站所有自定义倍率改回站点公布的值？', '已全部恢复为站点值', function () {
-              return writeOp('POST', '/api/providers/' + encodeURIComponent(id) + '/restore-ratio', {})
-            })
-          },
-        }, '全部恢复为站点值')))) : null
-
-  var loginPane = pane === 'login' ? h(MonitorLoginForm, { providerId: id, name: name, ctx: ctx }) : null
-
-  var pickPane = pane === 'pick' ? h(MonitorGroupPickPane, { providerId: id, name: name, ctx: ctx }) : null
+  var dragging = ctx.drag && ctx.drag.id === id
+  var over = ctx.drag && ctx.drag.over === id && ctx.drag.id !== id
 
   return h('div', {
-    key: id, className: 'card prov-card' + (p.paused ? ' is-paused' : ''),
+    key: id,
+    className: 'card prov-card' + (p.paused ? ' is-paused' : '') + (dragging ? ' dragging' : '') +
+      (over ? (ctx.drag.after ? ' drop-after' : ' drop-before') : ''),
     'data-provider': id, 'data-has-token': hasToken ? '1' : '0',
+    onDragOver: function (event) {
+      if (!ctx.drag || !ctx.drag.id || ctx.drag.id === id) return
+      event.preventDefault()
+      if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
+      var rect = event.currentTarget.getBoundingClientRect()
+      var after = event.clientY > rect.top + rect.height / 2
+      if (ctx.drag.over !== id || ctx.drag.after !== after) ctx.hoverDrag(id, after)
+    },
+    onDrop: function (event) {
+      if (!ctx.drag || !ctx.drag.id) return
+      event.preventDefault()
+      ctx.dropOn(id)
+    },
   },
     h('div', { className: 'prov-head' },
       h('div', { className: 'prov-id' },
-        h('span', {
-          className: 'dot ' + (tokenBroken ? 'red' : hasToken ? 'green' : ''),
-          title: tokenBroken ? '令牌已失效' : hasToken ? '令牌可用' : '还没填后台令牌',
-        }),
+        monitorLoginDot(p),
         h('b', { title: name }, name),
         openUrl ? h('a', {
           className: 'icon-btn prov-open', href: openUrl, target: '_blank', rel: 'noopener noreferrer', title: '打开站点',
@@ -1334,8 +1702,30 @@ function monitorSiteCard(view, ctx) {
         p.paused ? h('span', { className: 'badge warn' }, '已暂停') : null),
       h('div', { className: 'prov-head-right' },
         h('span', { className: 'hint', title: p.quotaUpdatedAt || '还没同步过' }, monitorAgo(p.quotaUpdatedAt) || '还没同步过'),
-        iconBtn('order-up', 'prov-order-up', '上移站点（保存在整站顺序里）', '↑', function () { ctx.moveProvider(id, -1) }),
-        iconBtn('order-down', 'prov-order-down', '下移站点', '↓', function () { ctx.moveProvider(id, 1) }),
+        // 拖动手柄：只认这一颗「名次」，整卡可拖会让选文字、点按钮都变别扭（网页版同款）。
+        // 键盘留一条路：聚焦后 ↑/↓ 与相邻站点换位。
+        h('button', {
+          type: 'button', className: 'prov-pri', draggable: true,
+          title: '按住拖动这张卡片调整顺序（聚焦后也可用 ↑ / ↓）',
+          style: { border: 'none' },
+          onDragStart: function (event) {
+            if (event.dataTransfer) {
+              event.dataTransfer.effectAllowed = 'move'
+              event.dataTransfer.setData('text/plain', id)
+            }
+            ctx.startDrag(id)
+          },
+          onDragEnd: function () { ctx.endDrag() },
+          onKeyDown: function (event) {
+            if (event.key === 'ArrowUp') { event.preventDefault(); ctx.moveProvider(id, -1) }
+            else if (event.key === 'ArrowDown') { event.preventDefault(); ctx.moveProvider(id, 1) }
+          },
+        },
+          h('span', { className: 'prov-pri-no' }, view.rank || ''),
+          h('span', { className: 'prov-pri-grip' }, Icon('grip', { size: 12 }))),
+        iconBtn('edit', 'prov-edit', '编辑站点信息：名称、网站地址、API 端点、备注', Icon('edit', { size: 13 }), function () {
+          ctx.openModal(id, 'settings')
+        }),
         iconBtn('pause', 'prov-pause', p.paused ? '恢复：重新接请求、跑探针、进比价' : '暂停：不接新请求、不探针、不进比价', monitorPauseIcon(13), function () {
           ctx.run((p.paused ? 'resume:' : 'pause:') + id, p.paused ? '已恢复' : '已暂停', function () {
             return writeOp('PATCH', '/api/providers/' + encodeURIComponent(id), { paused: !p.paused })
@@ -1371,34 +1761,43 @@ function monitorSiteCard(view, ctx) {
           })
         },
       })),
-      h('div', null, h('div', { className: 'k' }, '令牌'), h('b', null, tokenNode))),
+      h('div', null, h('div', { className: 'k' }, '令牌'),
+        h('b', null, tokenNode,
+          h('button', {
+            type: 'button', className: 'ghost tiny',
+            title: p.adminTokenTail ? '令牌尾号 …' + p.adminTokenTail : '未填站点令牌',
+            onClick: function () { ctx.openModal(id, 'token') },
+          }, hasToken ? '更换' : '填写')))),
     groups.length ? h('div', { className: 'prov-groups' },
       h('div', { className: 'k' }, '分组'),
       h('div', { className: 'prov-group-chips' },
         (expanded ? groups : groups.slice(0, 6)).map(function (g) {
-          return h('span', { key: 'grp' + g.key, className: 'group-chip', title: g.label },
-            monitorNum(g.ratio) === null ? g.label : '×' + Number(g.ratio).toFixed(2),
-            monitorNum(g.ratio) === null ? null : h('span', { className: 'chip-note' }, ' ' + g.label))
+          // 与网页版一致：胶囊底色按模型系列（vchip-*），组名在前，后面跟倍率或「混合」。
+          var tone = monitorRatioTone(g.ratio)
+          var note = g.mixed ? '混合' : monitorNum(g.ratio) === null ? '' : '×' + Number(g.ratio).toFixed(2)
+          return h('span', {
+            key: 'grp' + g.key,
+            className: 'group-chip' + (g.chipClass ? ' ' + g.chipClass : ''),
+            title: g.label,
+          },
+            g.name || '未分组',
+            note ? h('span', { className: 'chip-note' + (tone && !g.mixed ? ' ratio-tone ' + tone : '') }, ' ' + note) : null)
         }),
         moreGroups > 0 ? h('button', {
           type: 'button', className: 'group-chip group-more', onClick: function () { ctx.toggleGroups(id) },
         }, expanded ? '收起' : '还有 ' + moreGroups + ' 个') : null)) : null,
     h('div', { className: 'prov-actions' },
-      act('login', monitorLoginIcon(14), '账号登录', '用站点后台账号密码登录，自动获取令牌并识别系别', function () { ctx.togglePane(id, 'login') }, pane === 'login'),
-      act('pick', Icon('layers', { size: 14 }), '应用分组', '选你实际买的分组，倍率立刻落到这把 Key 的模型上', function () { ctx.togglePane(id, 'pick') }, pane === 'pick'),
+      act('login', monitorLoginIcon(14), '账号登录', '用站点后台账号密码登录，自动获取令牌并识别系别', function () { ctx.openModal(id, 'login') }, modalPane === 'login'),
+      act('pick', Icon('layers', { size: 14 }), '应用分组', '选你实际买的分组，倍率立刻落到这把 Key 的模型上', function () { ctx.openModal(id, 'pick') }, modalPane === 'pick'),
       actPost('sync', Icon('refresh', { size: 14 }), '一键同步', '重新拉这个站的模型列表', '/sync', '已同步「' + name + '」'),
-      act('keys', Icon('key', { size: 14 }), '密钥', '查看这个站的 Key', function () { ctx.togglePane(id, 'keys') }, pane === 'keys'),
-      act('rates', Icon('columns', { size: 14 }), '分组倍率', '站点公布的分组与倍率', function () { ctx.togglePane(id, 'rates') }, pane === 'rates'),
+      act('keys', Icon('key', { size: 14 }), '密钥', '查看这个站的 Key', function () { ctx.openModal(id, 'keys') }, modalPane === 'keys'),
+      act('rates', Icon('columns', { size: 14 }), '分组倍率', '站点公布的分组与倍率', function () { ctx.openModal(id, 'rates') }, modalPane === 'rates'),
       actPost('balance', Icon('wallet', { size: 14 }), '查余额', '重新读一次站点余额', '/balance', '已刷新「' + name + '」的余额'),
       actPost('usage', Icon('receipt', { size: 14 }), '用量核对', '核对站点侧用量与实际消耗', '/usage-check', '已核对「' + name + '」的用量'),
       h('button', {
         key: 'export', type: 'button', disabled: true,
         title: '宿主白名单没开放导出接口，先备份 daemon 的 data 目录',
-      }, monitorDownloadIcon(14), '导出配置')),
-    keyPane,
-    ratePane,
-    loginPane,
-    pickPane)
+      }, monitorDownloadIcon(14), '导出配置')))
 }
 
 /**
@@ -1448,7 +1847,7 @@ function MonitorLoginForm(props) {
         var label = lr.via === 'sub2api' ? 'Sub2API' : lr.via === 'oneapi' ? 'OneAPI/NewAPI' : String(lr.via || lr.kind || '未知系别')
         ctx.notify('登录成功 · 识别为 ' + label + '，令牌已自动获取并开始续期')
         setPass('')
-        ctx.togglePane(providerId, 'login')
+        ctx.closeModal()
         if (typeof ctx.reload === 'function') ctx.reload()
       } else {
         setErr('登录失败：' + errText(res && res.error))
@@ -1515,9 +1914,14 @@ function MonitorView(props) {
   var addPair = React.useState(false)
   var showAdd = addPair[0]
   var setShowAdd = addPair[1]
-  var panePair = React.useState({})
-  var panes = panePair[0]
-  var setPanes = panePair[1]
+  // 弹窗：{ id, pane }，一次只开一个（网页版同样是单例 #prov-modal）
+  var modalPair = React.useState(null)
+  var modal = modalPair[0]
+  var setModal = modalPair[1]
+  // 拖拽排序：{ id, over, after }
+  var dragPair = React.useState({ id: '', over: '', after: false })
+  var drag = dragPair[0]
+  var setDrag = dragPair[1]
   var groupPair = React.useState({})
   var groupOpen = groupPair[0]
   var setGroupOpen = groupPair[1]
@@ -1610,10 +2014,49 @@ function MonitorView(props) {
     })
   }
 
-  function togglePane(id, name) {
-    var next = Object.assign({}, panes)
-    next[id] = panes[id] === name ? '' : name
-    setPanes(next)
+  /** 打开站点弹窗（同一个站再点同一个 pane 视为关闭，和网页版一致）。 */
+  function openModal(id, pane) {
+    setModal(function (prev) {
+      if (prev && prev.id === id && prev.pane === pane) return null
+      return { id: id, pane: pane }
+    })
+  }
+
+  function closeModal() {
+    setModal(null)
+  }
+
+  /** 拖拽开始/结束：卡片据此画 dragging 与放置线。 */
+  function startDrag(id) {
+    setDrag({ id: id, over: '', after: false })
+  }
+
+  function endDrag() {
+    setDrag({ id: '', over: '', after: false })
+  }
+
+  function hoverDrag(id, after) {
+    setDrag(function (prev) {
+      if (prev.over === id && prev.after === after) return prev
+      return { id: prev.id, over: id, after: after }
+    })
+  }
+
+  /** 放下：把源站整条挪到目标站前/后，一次 POST 整份顺序（网页版同 endpoint）。 */
+  function dropOn(targetId) {
+    var source = drag.id
+    var after = drag.after
+    endDrag()
+    if (!source || source === targetId) return
+    var ids = providers.map(function (p) { return p.id })
+    var from = ids.indexOf(source)
+    if (from < 0 || ids.indexOf(targetId) < 0) return
+    ids.splice(from, 1)
+    var at = ids.indexOf(targetId)
+    ids.splice(after ? at + 1 : at, 0, source)
+    run('order:' + source, '站点顺序已保存', function () {
+      return writeOp('POST', '/api/providers/reorder', { ids: ids })
+    })
   }
 
   /** 站点排序：在全量站点序列里与相邻位对调，一次 POST 整份顺序。 */
@@ -1746,8 +2189,10 @@ function MonitorView(props) {
   var pageRows = matched.slice((safePage - 1) * MONITOR_PAGE_SIZE, safePage * MONITOR_PAGE_SIZE)
 
   var ctx = {
-    busy: busy, panes: panes, groupOpen: groupOpen, limit: limit,
-    run: run, notify: notify, togglePane: togglePane, toggleGroups: toggleGroups,
+    busy: busy, modal: modal, drag: drag, groupOpen: groupOpen, limit: limit,
+    run: run, notify: notify, toggleGroups: toggleGroups,
+    openModal: openModal, closeModal: closeModal,
+    startDrag: startDrag, endDrag: endDrag, hoverDrag: hoverDrag, dropOn: dropOn,
     reload: reload, offers: offers, moveProvider: moveProvider,
   }
 
@@ -1767,6 +2212,8 @@ function MonitorView(props) {
     syncNumber('warn', '阈值', '告警阈值（美元）'),
     syncNumber('price', '汇率', '默认充值汇率：1 个站点货币单位值多少人民币'),
     h('button', { type: 'button', className: 'primary tiny', disabled: busy === 'settings', onClick: saveSettings }, '保存'))
+
+  var documentModal = modal ? monitorViewOf(views, modal.id) : null
 
   var sitesHead = providers.length ? h('div', { className: 'sites-head' },
     h('div', { className: 'sites-title-block' },
@@ -1874,5 +2321,16 @@ function MonitorView(props) {
       })),
     h('div', { className: 'monitor-cols monitor-cols--feed' },
       h(MonitorRankingCard, { ranking: ranking, probeTotal: state.probeTotal })),
-    h(MonitorRoutingTable, { routing: routing }))
+    h(MonitorRoutingTable, { routing: routing }),
+    // 站点弹窗：卡片只留摘要，密钥/倍率/编辑/令牌/登录都在这里（照网页版 #prov-modal）
+    documentModal ? h(MonitorSiteModal, { view: documentModal, ctx: ctx, pane: modal.pane }) : null)
+}
+
+/** 按站点 id 从 views 里取出那张卡的数据（弹窗用，找不到返回 null）。 */
+function monitorViewOf(views, id) {
+  if (!Array.isArray(views) || !id) return null
+  for (var i = 0; i < views.length; i += 1) {
+    if (views[i] && views[i].provider && views[i].provider.id === id) return views[i]
+  }
+  return null
 }
