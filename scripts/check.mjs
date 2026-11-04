@@ -1842,6 +1842,44 @@ try {
   fail('站点页版式', String(err && err.message ? err.message : err))
 }
 
+console.log('\n[3n/4] 站点卡的暂停 / 恢复按钮')
+try {
+  const monSrc = await readFile(join(root, 'src/parts/10-monitor.js'), 'utf8')
+  const clientSrc = await readFile(join(root, 'lib/client.js'), 'utf8')
+
+  // 开关按钮的图标必须跟着状态换：原来两种状态都画 ⏸，暂停中的站点上那颗「暂停」其实是恢复。
+  const iconOk =
+    /function monitorPlayIcon\(size\)/.test(monSrc) &&
+    /p\.paused \? monitorPlayIcon\(13\) : monitorPauseIcon\(13\)/.test(monSrc)
+  if (iconOk) ok('暂停 / 恢复图标跟着状态换（⏸ 暂停中，▶ 恢复）')
+  else fail('暂停按钮图标', '缺 monitorPlayIcon 或没有按 p.paused 选图标')
+
+  // 图标按钮没有文字，读屏只能靠 aria-label；标签跟着状态走就不要 aria-pressed（否则会念成「恢复监控，未按下」）。
+  const ariaOk =
+    /'aria-label': \(p\.paused \? '恢复监控：' : '暂停监控：'\) \+ name/.test(monSrc) &&
+    !/['"]aria-pressed['"]\s*:/.test(monSrc) && /Object\.keys\(extra \|\| \{\}\)\.forEach/.test(monSrc)
+  if (ariaOk) ok('图标按钮带 aria-label（含站点名，随状态切换），且不再画蛇添足加 aria-pressed')
+  else fail('暂停按钮可访问性', '缺 aria-label / 混入 aria-pressed / iconBtn 不支持 extra')
+
+  // 点下去会发生什么、暂停到底停了哪些事，得写在提示里（网页版 toast 同款口径）。
+  const noticeOk =
+    /'」已暂停：不进比价、决策、探针和同步，随时可恢复'/.test(monSrc) &&
+    /'」已恢复：重新接请求、跑探针、进比价'/.test(monSrc) &&
+    /暂停监控：不接新请求、不探针、不进比价/.test(monSrc)
+  if (noticeOk) ok('提示说清暂停停掉了哪些事（比价 / 决策 / 探针 / 同步）')
+  else fail('暂停提示文案', '缺「暂停停掉什么」或「恢复后重新接什么」')
+
+  // 19px 见方、紧挨删除键 → 点错代价是全站停采或直接删站。统一放到 26px，删除再让开一点。
+  const hitOk =
+    /\.prov-card \.prov-head-right \.icon-btn\{width:26px;height:26px/.test(clientSrc) &&
+    /\.prov-card \.prov-head-right \.prov-del-icon\{margin-left:4px\}/.test(clientSrc) &&
+    /\.prov-card \.icon-btn\.prov-pause\.is-off\{color:var\(--warn-strong\)/.test(clientSrc)
+  if (hitOk) ok('卡片右上按钮 26px 命中区 + 删除键让开一格 + 恢复态有警示底色')
+  else fail('按钮命中区', '缺 26px 命中区 / 删除让位 / 恢复态配色')
+} catch (err) {
+  fail('暂停按钮', String(err && err.message ? err.message : err))
+}
+
 // ── 结果 ────────────────────────────────────────────────────────────console.log('')
 if (failures.length) {
   console.error(`✗ ${failures.length} 项失败：`)

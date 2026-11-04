@@ -307,6 +307,13 @@ function monitorPauseIcon(size) {
   }, h('rect', { x: 7, y: 5, width: 3.5, height: 14, rx: 1 }), h('rect', { x: 13.5, y: 5, width: 3.5, height: 14, rx: 1 }))
 }
 
+/** 已暂停的站点这颗按钮要做的是「恢复」，图标必须是 ▶ 而不是 ⏸——否则按钮永远在说反话。 */
+function monitorPlayIcon(size) {
+  return h('svg', {
+    viewBox: '0 0 24 24', width: size, height: size, fill: 'currentColor', stroke: 'none', 'aria-hidden': 'true',
+  }, h('path', { d: 'M8.5 4.8v14.4L19 12z' }))
+}
+
 function monitorLoginIcon(size) { return monitorSvg(size, ['M10 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h4', 'M15 8l4 4-4 4', 'M19 12H9']) }
 function monitorDownloadIcon(size) { return monitorSvg(size, ['M12 4v10', 'M8 10l4 4 4-4', 'M5 19h14']) }
 
@@ -2007,8 +2014,11 @@ function monitorSiteCard(view, ctx) {
   var busyHere = String(ctx.busy || '').indexOf(id) >= 0
   var limit = ctx.limit
 
-  function iconBtn(key, cls, title, icon, handler) {
-    return h('button', { key: key, type: 'button', className: 'icon-btn ' + cls, title: title, disabled: busyHere, onClick: handler }, icon)
+  function iconBtn(key, cls, title, icon, handler, extra) {
+    var props = { key: key, type: 'button', className: 'icon-btn ' + cls, title: title, disabled: busyHere, onClick: handler }
+    // 图标按钮没有文字，读屏只能靠 aria-label；extra 用来补 aria-* 或改 className。
+    Object.keys(extra || {}).forEach(function (k) { props[k] = extra[k] })
+    return h('button', props, icon)
   }
 
   function act(key, icon, label, tip, handler, on) {
@@ -2113,11 +2123,21 @@ function monitorSiteCard(view, ctx) {
         iconBtn('edit', 'prov-edit', '编辑站点信息：名称、网站地址、API 端点、备注', Icon('edit', { size: 13 }), function () {
           ctx.openModal(id, 'settings')
         }),
-        iconBtn('pause', 'prov-pause', p.paused ? '恢复：重新接请求、跑探针、进比价' : '暂停：不接新请求、不探针、不进比价', monitorPauseIcon(13), function () {
-          ctx.run((p.paused ? 'resume:' : 'pause:') + id, p.paused ? '已恢复' : '已暂停', function () {
-            return writeOp('PATCH', '/api/providers/' + encodeURIComponent(id), { paused: !p.paused })
-          })
-        }),
+        // 这颗按钮是开关，但图标必须跟着状态换（⏸ → ▶），标题/读屏文案说「点下去会发生什么」，
+        // 提示里写清暂停到底停了哪些事（网页版 toast 同款口径）。
+        iconBtn('pause', 'prov-pause' + (p.paused ? ' is-off' : ''),
+          p.paused ? '恢复监控：重新接请求、跑探针、进比价' : '暂停监控：不接新请求、不探针、不进比价',
+          p.paused ? monitorPlayIcon(13) : monitorPauseIcon(13),
+          function () {
+            ctx.run((p.paused ? 'resume:' : 'pause:') + id,
+              p.paused ? '「' + name + '」已恢复：重新接请求、跑探针、进比价'
+                : '「' + name + '」已暂停：不进比价、决策、探针和同步，随时可恢复',
+              function () {
+                return writeOp('PATCH', '/api/providers/' + encodeURIComponent(id), { paused: !p.paused })
+              })
+          },
+          // 标签本身跟着状态走（暂停监控 / 恢复监控），按 WAI-ARIA 就不该再加 aria-pressed，否则读屏会念成「恢复监控，未按下」。
+          { 'aria-label': (p.paused ? '恢复监控：' : '暂停监控：') + name }),
         iconBtn('del', 'prov-del-icon', '删除站点', Icon('trash', { size: 13 }), function () {
           confirmThen('删除站点「' + name + '」？它的 Key 和模型列表会一起删掉，这个操作不能撤销。', '站点已删除', function () {
             return writeOp('DELETE', '/api/providers/' + encodeURIComponent(id))
