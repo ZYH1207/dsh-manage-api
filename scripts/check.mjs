@@ -1697,6 +1697,57 @@ try {
   fail('站点卡与网页端对齐', String(err && err.message ? err.message : err))
 }
 
+console.log('\n[3l/4] 弹窗口径与网页端一致（密钥 / 用量核对）')
+try {
+  const monitorSrc2 = await readFile(join(root, 'src/parts/10-monitor.js'), 'utf8')
+  const proxySrc = await readFile(join(root, 'lib/write-proxy.js'), 'utf8')
+  const keysAt = monitorSrc2.indexOf("'data-pane': 'keys'")
+  const keysSeg = keysAt < 0 ? '' : monitorSrc2.slice(keysAt, keysAt + 3600)
+
+  // 网页版把 API 端点放在密钥面板顶上（整站一份，所有 Key 共用）
+  const baseFormOk =
+    /'API 端点'/.test(keysSeg) && /function saveBase\(/.test(monitorSrc2) &&
+    /整站填一次即可，所有 Key 共用。/.test(keysSeg) &&
+    /\{ baseUrl: next \}/.test(monitorSrc2)
+  if (baseFormOk) ok('密钥面板顶部有 API 端点输入框，整站共用一份（和网页端 [data-pane=keys] 一样）')
+  else fail('API 端点表单', '缺 API 端点输入 / saveBase / 共用提示 / PATCH baseUrl')
+
+  // Key 行：分组胶囊 + N 个模型 + 删除（点胶囊直接切到「应用分组」并预选这把 Key）
+  const keyRowOk =
+    /ctx\.openModal\(id, 'pick', \{ credentialId: c\.id \}\)/.test(keysSeg) &&
+    /offersOf\(c\.id\)\.length \+ ' 个模型'/.test(keysSeg) &&
+    /'分组 · ' \+ c\.group : '选分组'/.test(keysSeg)
+  if (keyRowOk) ok('Key 行带分组胶囊（点开就切到应用分组、预选这把 Key）+ 模型数 + 删除')
+  else fail('Key 行', '缺分组胶囊 / 模型数 / 预选 credentialId')
+
+  // 用量核对：口径照抄网页版 renderUsageCheck —— 上报要减掉缓存再比，短请求不判定
+  const usageStart = monitorSrc2.indexOf('/** 用量核对 pane：估算 / 站点账单 / 抽样对账')
+  const usageSeg = usageStart < 0 ? '' : monitorSrc2.slice(usageStart, usageStart + 7000)
+  const usageOk =
+    /var MONITOR_USAGE_MIN_TOKENS = 800/.test(monitorSrc2) &&
+    /Math\.max\(0, sample\.reported - cached\)/.test(monitorSrc2) &&
+    /'扣费核验'/.test(usageSeg) && /站点全站账单/.test(usageSeg) &&
+    /summary\.usageCheck/.test(usageSeg) &&
+    /'重新核对'/.test(monitorSrc2) && /'站点原始返回'/.test(usageSeg)
+  if (usageOk) ok('用量核对面板摊开「扣费核验 / 网关用量 / 站点账单 / 样本差值 / 原始返回」，口径与网页端一致')
+  else fail('用量核对面板', '缺口径常量、扣费核验、站点账单、summary.usageCheck、重新核对或原始返回')
+
+  // 卡片按钮改成开弹窗（之前的实现是点完只 POST，用户看不到结果）
+  const usageBtnOk =
+    /act\('usage', Icon\('receipt', \{ size: 14 \}\)/.test(monitorSrc2) &&
+    /ctx\.openModal\(id, 'usage'\)/.test(monitorSrc2) &&
+    !/actPost\('usage'/.test(monitorSrc2)
+  if (usageBtnOk) ok('站点卡「用量核对」开弹窗看对账结果，不再点完就沉默')
+  else fail('用量核对按钮', '按钮仍是 actPost，或没开弹窗')
+
+  // 回执要靠 summary 传回来：宿主 runWrite 只回 summary，不回 body
+  const smallKeysOk = /'usageCheck'/.test(proxySrc) && /'kind'/.test(proxySrc)
+  if (smallKeysOk) ok('write 回执带 usageCheck 与 kind（宿主只回 summary，加了才会传到面板）')
+  else fail('write 回执', 'SMALL_KEYS 缺 usageCheck / kind')
+} catch (err) {
+  fail('弹窗口径与网页端一致', String(err && err.message ? err.message : err))
+}
+
 // ── 结果 ────────────────────────────────────────────────────────────console.log('')
 if (failures.length) {
   console.error(`✗ ${failures.length} 项失败：`)

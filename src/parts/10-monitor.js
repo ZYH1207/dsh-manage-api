@@ -1056,7 +1056,7 @@ function MonitorGroupPickPane(props) {
   var selectedPair = React.useState(null)
   var selected = selectedPair[0]
   var setSelected = selectedPair[1]
-  var credPair = React.useState('')
+  var credPair = React.useState(props.credentialId || '')
   var credId = credPair[0]
   var setCredId = credPair[1]
   var busyPair = React.useState(false)
@@ -1375,7 +1375,7 @@ function MonitorSiteModal(props) {
   else if (pane === 'settings') body = h(MonitorSiteForm, { view: view, ctx: ctx })
   else if (pane === 'token') body = h(MonitorTokenForm, { view: view, ctx: ctx })
   else if (pane === 'login') body = h(MonitorLoginForm, { providerId: p.id, name: p.name || p.id, ctx: ctx })
-  else if (pane === 'pick') body = h(MonitorGroupPickPane, { providerId: p.id, name: p.name || p.id, ctx: ctx })
+  else if (pane === 'pick') body = h(MonitorGroupPickPane, { providerId: p.id, name: p.name || p.id, ctx: ctx, credentialId: props.credentialId || '' })
 
   return h('div', { className: 'modal', 'data-pane': pane, role: 'dialog', 'aria-modal': 'true', 'aria-label': title },
     h('div', { className: 'modal-backdrop', onClick: function () { ctx.closeModal() } }),
@@ -1413,6 +1413,36 @@ function MonitorKeysPane(props) {
   var group = groupPair[0]
   var busy = busyPair[0]
   var err = errPair[0]
+  var p = view.provider
+  var offersOf = function (credentialId) {
+    var all = (ctx.offers || []).filter(function (o) { return o && o.providerId === id })
+    if (!credentialId) return all
+    return all.filter(function (o) { return o.credentialId === credentialId })
+  }
+  // API 端点是整站一份（所有 Key 共用），网页版把这条放在 Key 列表顶上单独保存。
+  var basePair = React.useState(p.baseUrl || '')
+  var base = basePair[0]
+  var baseBusyPair = React.useState(false)
+  var baseBusy = baseBusyPair[0]
+
+  function saveBase() {
+    if (baseBusy) return
+    var next = String(base || '').trim()
+    if (next === String(p.baseUrl || '').trim()) { ctx.notify('API 端点没有变化'); return }
+    baseBusyPair[1](true)
+    writeOp('PATCH', '/api/providers/' + encodeURIComponent(id), { baseUrl: next }).then(function (res) {
+      baseBusyPair[1](false)
+      if (!res || res.ok === false) {
+        errPair[1]('保存 API 端点失败：' + ((res && (res.error || ('HTTP ' + res.status))) || '未知错误'))
+        return
+      }
+      ctx.notify('API 端点已保存')
+      if (typeof ctx.reload === 'function') ctx.reload()
+    }).catch(function (error) {
+      baseBusyPair[1](false)
+      errPair[1]('保存 API 端点失败：' + ((error && error.message) || String(error)))
+    })
+  }
 
   function add() {
     if (busy) return
@@ -1440,16 +1470,37 @@ function MonitorKeysPane(props) {
   }
 
   return h('div', { className: 'prov-detail', 'data-pane': 'keys' },
+    // 网页版把 API 端点放在 Key 列表顶上：整站一份，所有 Key 共用。
+    h('div', { className: 'keyrow', style: { borderBottom: '1px solid var(--border)', paddingBottom: '8px', marginBottom: '2px', gap: '8px' } },
+      h('span', { className: 'dim', style: { minWidth: '64px' } }, 'API 端点'),
+      h('input', {
+        type: 'text', placeholder: 'https://api.example.com/v1', value: base, disabled: baseBusy,
+        title: '程序真正请求的地址，整站共用一份；没写 /v1 会自动补',
+        style: { flex: 1, minWidth: '220px' },
+        onChange: function (event) { basePair[1](event.target.value) },
+        onKeyDown: function (event) { if (event.key === 'Enter') saveBase() },
+      }),
+      h('button', { type: 'button', className: 'ghost tiny', disabled: baseBusy, onClick: saveBase },
+        baseBusy ? '保存中…' : '保存')),
+    h('p', { className: 'hint', style: { margin: '0 0 6px' } }, '整站填一次即可，所有 Key 共用。'),
     h('h4', null, '已有 Key · ' + list.length + ' 把'),
     list.length === 0
-      ? h('p', { className: 'dim' }, '这个站还没有 Key。')
+      ? h('p', { className: 'dim' }, '还没有 Key，加一个才能拉模型。')
       : h('div', { className: 'keylist' }, list.map(function (c) {
           return h('div', { key: c.id, className: 'detail-line', style: { display: 'flex', alignItems: 'center', gap: '8px' } },
             h('b', null, c.label || '默认'),
             h('span', { className: 'dim' }, '尾号 ' + (c.tail || '----')),
-            c.group ? h('span', { className: 'dim', title: c.group }, '· ' + c.group) : null,
+            // 这把 Key 属于哪个分组：点一下就能换（会顺手把倍率填好），和网页版的胶囊同一个意思。
             h('button', {
-              type: 'button', className: 'ghost tiny', style: { marginLeft: 'auto' }, title: '删除这把 Key',
+              type: 'button', className: 'ghost tiny group-chip ' + monitorGroupChipClass(
+                (ctx.offers || []).filter(function (o) { return o && o.credentialId === c.id })),
+              title: c.group ? '这把 Key 属于这个分组，点这里换' : '还没选分组，点这里选（会顺便把倍率填好）',
+              onClick: function () { ctx.openModal(id, 'pick', { credentialId: c.id }) },
+            }, c.group ? '分组 · ' + c.group : '选分组'),
+            h('span', { className: 'dim' }, offersOf(c.id).length + ' 个模型'),
+            h('span', { className: 'grow' }),
+            h('button', {
+              type: 'button', className: 'ghost tiny', title: '删除这把 Key',
               onClick: function () {
                 var ask = typeof window !== 'undefined' && window.confirm ? window.confirm : null
                 if (ask && !ask('删除 Key「' + (c.label || '默认') + '」？对应的模型供给会一起消失。')) return
@@ -1475,7 +1526,11 @@ function MonitorKeysPane(props) {
     })),
     err ? h('p', { className: 'hint', style: { color: 'var(--warn, #b45309)' } }, err) : null,
     h('button', { type: 'button', className: 'primary tiny', disabled: busy, onClick: add },
-      busy ? '添加中…' : '添加这把 Key'))
+      busy ? '添加中…' : '添加这把 Key'),
+    p.hasAdminToken ? null : h('p', { className: 'hint', style: { marginTop: '8px', lineHeight: 1.7 } },
+      '「令牌」在站点卡片上（不在 Key 上）——它是站点后台的登录凭证，一个后台账号填一次，整站通用。',
+      '获取：登录后台 → F12 → Network → 点任意 /api/v1/ 请求 → 复制 Request Headers 里的 Authorization（去掉 Bearer 前缀）。',
+      '令牌会过期，失效后重新复制。填了令牌后会自动识别这个站是哪一系。'))
 }
 
 /** 分组倍率 pane：站点公布倍率 + 自定义倍率输入 + 全部恢复 */
@@ -1504,36 +1559,176 @@ function MonitorRatesPane(props) {
         }, '全部恢复为站点值'))))
 }
 
-/** 用量核对 pane：把 daemon 侧对账结果摊开（只读 + 重跑一次） */
+/** 用量核对 pane：估算 / 站点账单 / 抽样对账（照网页版 renderUsageCheck 的口径） */
+
+// 站点上报的 prompt_tokens 含缓存命中部分，直接和「按请求体数的全文」比会虚高
+// （实测同一批请求缓存占 99% 时会显示 +100%，其实是站点按缓存价少收了）。
+// 真正可比的是「上报 − 缓存」，短请求（<800 token）按比例放大的误差毫无意义，一律不判定。
+// 用量核对回执只活在前端（daemon 不落盘），按 providerId 缓存在模块作用域：
+// 关掉弹窗再打开还能看到上次结果，和网页版 usageCheckResults 一个思路。
+var MONITOR_USAGE_CHECKS = {}
+
+// 站点上报的 prompt_tokens 含缓存命中部分，直接和「按请求体数的全文」比会虚高。
+var MONITOR_USAGE_MIN_TOKENS = 800
+
+function monitorUsageNet(sample) {
+  if (!sample || typeof sample.reported !== 'number') return null
+  var cached = typeof sample.reportedCached === 'number' ? sample.reportedCached : 0
+  return Math.max(0, sample.reported - cached)
+}
+
+function monitorUsagePct(net, local) {
+  if (!local || net === null) return ''
+  if (local < MONITOR_USAGE_MIN_TOKENS) return '样本太小'
+  var diff = (net / local - 1) * 100
+  return (diff > 0 ? '+' : '') + diff.toFixed(0) + '%'
+}
+
+function monitorUsageTone(net, local) {
+  if (!local || net === null || local < MONITOR_USAGE_MIN_TOKENS) return ''
+  var ratio = net / local
+  return ratio > 2 ? 'danger' : ratio > 1.5 ? 'warn' : ''
+}
+
+/** 用量核对 pane：估算 / 站点账单 / 抽样对账（照网页版 renderUsageCheck 的口径） */
 function MonitorUsagePane(props) {
   var view = props.view
   var ctx = props.ctx
   var id = view.provider.id
-  var usage = view.usage || {}
-  var checkedAt = usage.checkedAt || ''
-  var rows = [
-    ['站点侧用量', usage.siteTokens === undefined || usage.siteTokens === null ? '未核对' : monitorTokens(usage.siteTokens)],
-    ['本地记录用量', usage.localTokens === undefined || usage.localTokens === null ? '未核对' : monitorTokens(usage.localTokens)],
-    ['差额', usage.diffTokens === undefined || usage.diffTokens === null ? '—' : monitorTokens(usage.diffTokens)],
-    ['核对时间', checkedAt ? monitorStamp(checkedAt) : '还没核对过'],
-  ]
+  var pair = React.useState(MONITOR_USAGE_CHECKS[id] || null)
+  var check = pair[0]
+  var setCheck = pair[1]
+  var busyPair = React.useState(false)
+  var busy = busyPair[0]
+  var setBusy = busyPair[1]
+
+  function money(value) {
+    var n = Number(value)
+    if (value === null || value === undefined || !isFinite(n)) return '—'
+    return fmtMoney(dispPrice(n))
+  }
+
+  function errText(error) {
+    return error && typeof error === 'object' && error.message ? error.message : String(error || '未知错误')
+  }
+
+  function refresh() {
+    if (busy) return
+    setBusy(true)
+    writeOp('POST', '/api/providers/' + encodeURIComponent(id) + '/usage-check', {}).then(function (res) {
+      setBusy(false)
+      if (!res || res.ok === false) {
+        // 失败也把弹窗撑住，否则用户点了就是「什么都没发生」。
+        var failed = { error: errText(res && res.error), estimate: {}, raw: null }
+        MONITOR_USAGE_CHECKS[id] = failed
+        setCheck(failed)
+        ctx.notify('没拉到站方数据：' + failed.error)
+        return
+      }
+      var body = (res.summary && res.summary.usageCheck) || null
+      MONITOR_USAGE_CHECKS[id] = body || { estimate: {}, raw: null }
+      setCheck(MONITOR_USAGE_CHECKS[id])
+      ctx.notify('已拉取站方数据')
+    }).catch(function (error) {
+      setBusy(false)
+      var failed = { error: errText(error), estimate: {}, raw: null }
+      MONITOR_USAGE_CHECKS[id] = failed
+      setCheck(failed)
+      ctx.notify('没拉到站方数据：' + failed.error)
+    })
+  }
+
+  // 网页版是「点按钮 → 先拉数据 → 再开面板」；这里面板先开、进来立刻拉一次，
+  // 已有缓存就不重拉（想重新对账点「重新核对」）。
+  React.useEffect(function () {
+    if (!MONITOR_USAGE_CHECKS[id]) refresh()
+  }, [id])
+
+  var est = (check && check.estimate) || {}
+  var verify = (check && check.verify) || {}
+  var site = verify.site || null
+  var samples = Array.isArray(verify.samples) ? verify.samples : []
+  var comparable = samples.filter(function (x) { return typeof x.local === 'number' && x.local > 0 })
+  var suspicious = samples.filter(function (x) { return x.suspicious })
+  var sampleRows = comparable.slice(0, 8)
+
+  var head = check
+    ? h('div', { className: 'keyrow', style: { border: 'none', paddingBottom: '4px' } },
+        h('span', { className: 'dim' }, '扣费核验'),
+        h('span', { className: 'grow' }),
+        suspicious.length
+          ? h('span', { className: 'badge danger' }, suspicious.length + ' 条上报异常')
+          : comparable.length
+            ? h('span', { className: 'badge ok' }, '样本正常')
+            : h('span', { className: 'badge' }, '还没有样本'))
+    : null
+
+  var estimateBlock = check
+    ? h('div', { style: { fontSize: '12px', lineHeight: 1.9, padding: '2px 0 4px' } },
+        h('div', null,
+          '我们记录的网关用量：', h('b', null, money(est.cost)),
+          h('span', { className: 'dim' },
+            '（' + (est.requests || 0) + ' 次 · 输入 ' + monitorTokens(est.input || 0) + ' / 输出 ' + monitorTokens(est.output || 0) + '）')),
+        site
+          ? h('div', { className: 'dim' },
+              '站点全站账单：', h('b', null, site.actualCost === null || site.actualCost === undefined ? '—' : money(site.actualCost * (typeof rateCny === 'function' ? rateCny() : 1))),
+              '（' + (site.requests === null || site.requests === undefined ? '—' : site.requests) + ' 次请求）')
+          : null)
+    : null
+
+  var compareHint = site
+    ? h('p', { className: 'hint', style: { margin: '2px 0 6px', lineHeight: 1.7 } },
+        '两个数不是一回事，不该相等：上面只算经过网关的业务请求，且单价用本地存的、token 靠上游上报（上游不返回 usage 时只能记 0）；',
+        '下面含探针自检（每个模型每次 5 个请求，真实扣费）和其他未经网关的调用，且每个数字都是站点自己算的。对账请看下面的单价与样本，不要拿两个总额相减。')
+    : null
+
+  var sampleTable = sampleRows.length
+    ? h('table', { className: 'mini-table', style: { marginTop: '6px' } },
+        h('thead', null, h('tr', null,
+          h('th', null, '时间'), h('th', null, '模型'),
+          h('th', { className: 'num' }, '本地估算'), h('th', { className: 'num' }, '站点上报'),
+          h('th', { className: 'num' }, '其中缓存'), h('th', { className: 'num' }, '差值'))),
+        h('tbody', null, sampleRows.map(function (x, index) {
+          var net = monitorUsageNet(x)
+          var cached = typeof x.reportedCached === 'number' ? x.reportedCached : 0
+          return h('tr', { key: 'u' + index + (x.at || '') },
+            h('td', { className: 'mono', style: { fontSize: '11px' } }, monitorStamp(x.at) || '—'),
+            h('td', { className: 'mono', style: { fontSize: '11px' } }, x.modelKey || '—'),
+            h('td', { className: 'num' }, x.local === null ? '—' : monitorTokens(x.local)),
+            h('td', { className: 'num' }, x.reported === null ? '—' : monitorTokens(x.reported)),
+            h('td', { className: 'num dim' }, cached ? monitorTokens(cached) : '—'),
+            h('td', { className: 'num ' + monitorUsageTone(net, x.local) }, monitorUsagePct(net, x.local) || '—'))
+        })))
+    : h('p', { className: 'hint', style: { padding: '2px 0 6px' } },
+        '还没有样本：网关转发 20 次成功请求后会开始抽样。')
+
+  var sampleHint = sampleRows.length
+    ? h('p', { className: 'hint', style: { margin: '6px 0 0', lineHeight: 1.7 } },
+        '本地估算 = 按请求体重新数的 token；站点上报 = 上游返回的 prompt_tokens（含命中缓存的部分）。',
+        '「差值」比较的是「上报 − 缓存」与本地估算：缓存命中率高时这会是很大的负数，因为本地按全文数、而站点只对未命中的部分收全价——负数才是正常，明显为正才说明站点多算了输入。少于 800 token 的短请求不判定（启发式误差太大）。')
+    : null
+
+  var rawBlock = check && check.raw !== undefined && check.raw !== null
+    ? h('details', { style: { marginTop: '8px' } },
+        h('summary', { style: { cursor: 'pointer', fontSize: '11px', color: 'var(--faint)' } }, '站点原始返回'),
+        h('pre', { className: 'raw-box' }, JSON.stringify(check.raw, null, 2)))
+    : null
+
   return h('div', { className: 'prov-detail', 'data-pane': 'usage' },
-    h('h4', null, '用量核对'),
-    usage.error ? h('p', { className: 'hint' }, '上次核对失败：' + String(usage.error)) : null,
-    h('div', null, rows.map(function (row) {
-      return h('div', { key: 'u' + row[0], className: 'detail-line' },
-        h('span', { className: 'dim' }, row[0]), h('b', null, row[1]))
-    })),
-    h('button', {
-      type: 'button', className: 'primary tiny', disabled: String(ctx.busy || '').indexOf(id) >= 0,
-      title: '让 daemon 去站点核对一次用量',
-      onClick: function () {
-        ctx.run('usage:' + id, '已核对「' + (view.provider.name || id) + '」的用量', function () {
-          return writeOp('POST', '/api/providers/' + encodeURIComponent(id) + '/usage-check', {})
-        })
-      },
-    }, '重新核对'))
+    h('p', { className: 'hint', style: { margin: '0 0 6px' } },
+      '用管理令牌拉站方用量，和我们的估算对一遍账；这个结果不落盘，只在当前面板里有效。'),
+    check && check.error ? h('p', { className: 'hint', style: { color: 'var(--warn, #b45309)' } }, '没拉到站方数据：' + check.error) : null,
+    head,
+    estimateBlock,
+    compareHint,
+    check ? [sampleTable, sampleHint, rawBlock] : null,
+    h('div', { style: { marginTop: '10px' } },
+      h('button', {
+        type: 'button', className: 'primary tiny', disabled: busy,
+        onClick: refresh,
+      }, busy ? '核对中…' : (check ? '重新核对' : '开始核对'))))
 }
+
 
 /** 编辑 pane：名称 / 网站地址 / API 端点 / 备注（网页版 [data-pane=settings] 同款四栏） */
 function MonitorSiteForm(props) {
@@ -1583,6 +1778,9 @@ function MonitorSiteForm(props) {
     monitorField('网站地址', h('input', { type: 'text', placeholder: 'https://站点首页', value: site, disabled: busy, onChange: function (e) { sitePair[1](e.target.value) } })),
     monitorField('API 端点', h('input', { type: 'text', placeholder: 'https://站点/v1', value: base, disabled: busy, onChange: function (e) { basePair[1](e.target.value) } })),
     monitorField('备注', h('input', { type: 'text', placeholder: '给自己看的', value: note, disabled: busy, onChange: function (e) { notePair[1](e.target.value) } })),
+    // 网页版这句提示挺关键：两个地址经常被填反（后台在 /dashboard，API 在 /v1）。
+    h('p', { className: 'hint', style: { margin: '0 0 10px', lineHeight: 1.7 } },
+      '网站地址是卡片上「打开站点」跳的页面；API 端点是程序请求的地址。'),
     errPair[0] ? h('p', { className: 'hint', style: { color: 'var(--warn, #b45309)' } }, errPair[0]) : null,
     h('button', { type: 'button', className: 'primary tiny', disabled: busy, onClick: save }, busy ? '保存中…' : '保存'))
 }
@@ -1832,7 +2030,7 @@ function monitorSiteCard(view, ctx) {
       act('keys', Icon('key', { size: 14 }), '密钥', '查看这个站的 Key', function () { ctx.openModal(id, 'keys') }, modalPane === 'keys'),
       act('rates', Icon('columns', { size: 14 }), '分组倍率', '站点公布的分组与倍率', function () { ctx.openModal(id, 'rates') }, modalPane === 'rates'),
       actPost('balance', Icon('wallet', { size: 14 }), '查余额', '重新读一次站点余额', '/balance', '已刷新「' + name + '」的余额'),
-      actPost('usage', Icon('receipt', { size: 14 }), '用量核对', '核对站点侧用量与实际消耗', '/usage-check', '已核对「' + name + '」的用量'),
+      act('usage', Icon('receipt', { size: 14 }), '用量核对', '核对站点侧用量与实际消耗', function () { ctx.openModal(id, 'usage') }, modalPane === 'usage'),
       h('button', {
         key: 'export', type: 'button', disabled: true,
         title: '宿主白名单没开放导出接口，先备份 daemon 的 data 目录',
@@ -2083,10 +2281,11 @@ function MonitorView(props) {
   }
 
   /** 打开站点弹窗（同一个站再点同一个 pane 视为关闭，和网页版一致）。 */
-  function openModal(id, pane) {
+  function openModal(id, pane, extra) {
     setModal(function (prev) {
       if (prev && prev.id === id && prev.pane === pane) return null
-      return { id: id, pane: pane }
+      // extra 只用于「从某把 Key 上的分组胶囊点进来」：应用分组要知道作用在哪把 Key 上。
+      return { id: id, pane: pane, credentialId: (extra && extra.credentialId) || '' }
     })
   }
 
@@ -2451,7 +2650,7 @@ function MonitorView(props) {
       h(MonitorRankingCard, { ranking: ranking, probeTotal: state.probeTotal })),
     h(MonitorRoutingTable, { routing: routing }),
     // 站点弹窗：卡片只留摘要，密钥/倍率/编辑/令牌/登录都在这里（照网页版 #prov-modal）
-    documentModal ? h(MonitorSiteModal, { view: documentModal, ctx: ctx, pane: modal.pane }) : null)
+    documentModal ? h(MonitorSiteModal, { view: documentModal, ctx: ctx, pane: modal.pane, credentialId: modal.credentialId }) : null)
 }
 
 /** 按站点 id 从 views 里取出那张卡的数据（弹窗用，找不到返回 null）。 */
