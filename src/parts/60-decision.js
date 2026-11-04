@@ -297,20 +297,34 @@ function DecisionView(props) {
       }
       setLoading(true)
       setLoadError('')
-      fetchJson('decisions').then(function (res) {
-        if (!mountedRef.current) return
-        setLoading(false)
-        if (!res || !res.ok) {
-          setLoadError((res && res.error) || '读取决策数据失败')
-          return
-        }
-        // host 侧已经把 daemon 全量快照裁成一个字段，这里不再自己解 state 信封
-        var body = res.body || {}
-        var list = Array.isArray(body.decisions) ? body.decisions : []
-        lastFetchRef.current = Date.now()
-        stampRef.current = stamp
-        setFetched(list)
-      })
+      // 老宿主（还没重载插件）没有 /decisions 路由，会回 404「未知路由」：
+      // 这时退回旧路子自己拉全量快照，别让决策页直接空掉。
+      var takeFull = function () {
+        return fetchJson('state?full=1').then(function (res) {
+          if (!res || !res.ok) {
+            return { list: [], error: (res && res.error) || '读取全量快照失败' }
+          }
+          var body = res.body || {}
+          var inner = body.state || body
+          return { list: inner && Array.isArray(inner.decisions) ? inner.decisions : [], error: '' }
+        })
+      }
+      fetchJson('decisions')
+        .then(function (res) {
+          if (res && res.ok) return { list: (res.body && Array.isArray(res.body.decisions) && res.body.decisions) || [], error: '' }
+          return takeFull()
+        })
+        .then(function (out) {
+          if (!mountedRef.current) return
+          setLoading(false)
+          if (out.error) {
+            setLoadError(out.error)
+            return
+          }
+          lastFetchRef.current = Date.now()
+          stampRef.current = stamp
+          setFetched(out.list || [])
+        })
     },
     [embedded, stamp],
   )

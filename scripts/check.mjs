@@ -1492,19 +1492,27 @@ try {
   else fail('decisions 路由', 'lib/routes.js 里没找到 decisions 路由或它的两处兜底')
 
   const partsSrc = await readFile(join(root, 'src/parts/60-decision.js'), 'utf8')
-  if (/fetchJson\('decisions'\)/.test(partsSrc) && !/state\?full=1/.test(partsSrc)) {
-    ok('决策页只请求 /decisions — 不再自己拉 state?full=1')
+  // 首选 /decisions；老宿主（插件升级了但宿主没重载）没有这条路由，必须有回退，
+  // 否则决策页会直接报「未知路由」——0.16.3 首发就踩过这个。
+  const primary = /fetchJson\('decisions'\)/.test(partsSrc)
+  const fallback = /fetchJson\('state\?full=1'\)/.test(partsSrc) && /return takeFull\(\)/.test(partsSrc)
+  if (primary && fallback) {
+    ok('决策页首选 /decisions，老宿主 404 时回退 state?full=1')
+  } else if (primary) {
+    fail('决策页取数', '没有回退：宿主未重载插件时决策页会直接报「未知路由」')
   } else {
-    fail('决策页取数', '仍在拉 state?full=1，或没改成 fetchJson(\'decisions\')')
+    fail('决策页取数', '没改成 fetchJson(\'decisions\')')
   }
 
-  // 任何页面都不该再为了某个字段去搬整份 state
+  // 除决策页那一处兼容回退外，任何页面都不该再为了某个字段去搬整份 state
   const offenders = []
   for (const name of ['05-overview.js', '10-monitor.js', '20-free.js', '30-gateway.js', '40-benchmark.js', '50-pricing.js', '60-decision.js', '70-probes.js', '80-usage.js']) {
     const src = await readFile(join(root, 'src/parts', name), 'utf8')
-    if (/full=1/.test(src)) offenders.push(name)
+    const hits = (src.match(/full=1/g) || []).length
+    const budget = name === '60-decision.js' ? 1 : 0
+    if (hits > budget) offenders.push(`${name}×${hits}`)
   }
-  if (!offenders.length) ok('9 个子页都没有 full=1 的整份快照请求')
+  if (!offenders.length) ok('整份快照只剩决策页那一处兼容回退')
   else fail('仍有页面拉整份 state', offenders.join('、'))
 } catch (err) {
   fail('决策数据只拉一个字段', String(err && err.message ? err.message : err))
