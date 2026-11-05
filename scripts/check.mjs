@@ -2026,6 +2026,75 @@ try {
   fail('清空配额', String(err && err.message ? err.message : err))
 }
 
+console.log('\n[3s/4] 登录「系别识别不出」的确认流程')
+try {
+  const monSrc2 = await readFile(join(root, 'src/parts/10-monitor.js'), 'utf8')
+  const daemonSrc2 = await readFile(join(root, 'lib/daemon.js'), 'utf8')
+
+  // 宿主面板里 window.confirm 会被吞掉：用户只看到一行红字、没有按钮，流程直接断在 409。
+  const noNativeConfirm = !/window\.confirm\s*\?/.test(monSrc2) && !/window\.confirm\(/.test(monSrc2)
+  if (noNativeConfirm) ok('不再用 window.confirm 做确认（宿主面板里它不弹，用户会卡在没有按钮的死路上）')
+  else fail('原生确认框', '仍在用 window.confirm')
+
+  // 409 needConfirm → 行内确认条（继续 / 取消），点「继续」才带 confirmUnknown 重发。
+  const barOk =
+    /var needPair = React\.useState\(null\)/.test(monSrc2) &&
+    /role: 'alertdialog'/.test(monSrc2) &&
+    /function confirmProceed\(\)/.test(monSrc2) &&
+    /confirmUnknown: true,/.test(monSrc2) &&
+    /setNeedConfirm\(\{ message: errText\(res\.error\) \}\)/.test(monSrc2)
+  if (barOk) ok('409 needConfirm 亮出行内确认条（继续尝试两种协议 / 取消），点继续才重发 confirmUnknown')
+  else fail('确认条', '缺 needConfirm 状态、alertdialog、confirmProceed 或 confirmUnknown 重发')
+
+  // 取消要留下痕迹，别让人以为点了没反应。
+  const cancelOk = /已取消：没有向站点发送登录试探。/.test(monSrc2)
+  if (cancelOk) ok('点「取消」会写明「没有向站点发送登录试探」')
+  else fail('取消提示', '取消后没有任何反馈文案')
+
+  // 宿主 daemonSend 只透传 body.error 字符串会丢掉 needConfirm 这个标志位，面板永远收不到信号。
+  const passOk =
+    /Object\.assign\(\{\}, body, \{ message: message \}\)/.test(daemonSrc2) &&
+    /needConfirm/.test(daemonSrc2)
+  if (passOk) ok('宿主把 daemon 的错误体原样透传（needConfirm 等附加字段不再被摘掉）')
+  else fail('needConfirm 透传', 'daemonSend 仍只返回 body.error 字符串')
+} catch (err) {
+  fail('登录确认流程', String(err && err.message ? err.message : err))
+}
+
+console.log('\n[3t/4] 面板自己的确认条（window.confirm 在这个宿主里不弹）')
+try {
+  const monSrc3 = await readFile(join(root, 'src/parts/10-monitor.js'), 'utf8')
+  const clientSrc4 = await readFile(join(root, 'lib/client.js'), 'utf8')
+
+  const askOk =
+    /function askConfirm\(text, run\)/.test(monSrc3) &&
+    /askConfirm: askConfirm,/.test(monSrc3) &&
+    /typeof ctx\.askConfirm !== 'function'/.test(monSrc3) &&
+    /ctx\.askConfirm\('删除 Key/.test(monSrc3) &&
+    /ctx\.askConfirm\('把这个站所有自定义倍率/.test(monSrc3)
+  if (askOk) ok('删除站点 / 删除 Key / 恢复倍率都改走 ctx.askConfirm（不再依赖原生 confirm）')
+  else fail('确认动作接入', '还有危险动作没接 askConfirm')
+
+  const layerOk =
+    /className: 'ma-ask-layer'/.test(monSrc3) && /className: 'ma-ask-bar'/.test(monSrc3) &&
+    /'aria-label': '确认操作'/.test(monSrc3) && /}, '确认'\)/.test(monSrc3) && /}, '取消'\)/.test(monSrc3)
+  if (layerOk) ok('确认条有遮罩层 + 确认/取消两个按钮 + alertdialog 语义')
+  else fail('确认条渲染', '缺遮罩层或按钮')
+
+  // 12 秒没人点就自动收起，别让确认条一直挡着页面
+  const timeoutOk = /setTimeout\(function \(\) \{ setAsk\(null\) \}, 12000\)/.test(monSrc3)
+  if (timeoutOk) ok('确认条 12 秒没人理会会自动收起（且不执行任何动作）')
+  else fail('确认条超时', '没有自动收起逻辑')
+
+  const cssOk2 = /\.ma-ask-layer\{position:fixed/.test(clientSrc4) &&
+    /\.ma-ask-bar\{width:min\(460px/.test(clientSrc4) &&
+    /\.ma-confirm-bar\{margin:12px 0 0/.test(clientSrc4)
+  if (cssOk2) ok('确认条与登录行内提示都有配套样式')
+  else fail('确认条样式', 'EXTRA_CSS 缺 ma-ask-layer / ma-ask-bar / ma-confirm-bar')
+} catch (err) {
+  fail('确认条', String(err && err.message ? err.message : err))
+}
+
 // ── 结果 ────────────────────────────────────────────────────────────console.log('')
 if (failures.length) {
   console.error(`✗ ${failures.length} 项失败：`)
