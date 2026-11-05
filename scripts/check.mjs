@@ -2000,6 +2000,32 @@ try {
   fail('站点卡表头', String(err && err.message ? err.message : err))
 }
 
+console.log('\n[3r/4] 清空配额要真的能清空')
+try {
+  const freeSrc2 = await readFile(join(root, 'src/parts/20-free.js'), 'utf8')
+  const daemonSrc = await readFile(join(root, 'lib/daemon.js'), 'utf8')
+  const clientSrc3 = await readFile(join(root, 'lib/client.js'), 'utf8')
+
+  // daemon 的清空判定是 `ctx.body?.quota ?? ctx.body ?? null`：只有整个 body 是 null 才会走 clearing。
+  // 发 {quota:null} 会被当成「配额 = 这个对象」，normalize 失败 → 报「配额需要包含一个不小于 0 的上限」。
+  const payloadOk = /var payload = quota === null \? null : \{ quota: quota \}/.test(freeSrc2)
+  if (payloadOk) ok('清空配额时 payload 发 null（不是 {quota:null}），才会命中 daemon 的 clearing 分支')
+  else fail('清空配额 payload', '取消配额时仍然发 {quota:null}')
+
+  // 但两处默认值折叠会把 null 变回 {}：`payload || {}` / `payload ?? {}`。
+  const clientOk = /payload: payload === undefined \? \{\} : payload/.test(clientSrc3) &&
+    !/payload: payload \|\| \{\}/.test(clientSrc3)
+  if (clientOk) ok('客户端 writeOp 不再把显式 null 折成 {}')
+  else fail('writeOp payload', '仍是 payload || {}，null 会被折成 {}')
+
+  const daemonOk = /JSON\.stringify\(payload === undefined \? \{\} : payload\)/.test(daemonSrc) &&
+    !/JSON\.stringify\(payload \?\? \{\}\)/.test(daemonSrc)
+  if (daemonOk) ok('宿主转发的 body 也不再折叠 null（发成字面量 null）')
+  else fail('daemonSend body', '仍是 payload ?? {}，null 会被折成 {}')
+} catch (err) {
+  fail('清空配额', String(err && err.message ? err.message : err))
+}
+
 // ── 结果 ────────────────────────────────────────────────────────────console.log('')
 if (failures.length) {
   console.error(`✗ ${failures.length} 项失败：`)

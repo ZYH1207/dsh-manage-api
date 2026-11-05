@@ -247,7 +247,11 @@
           revert()
           notify({ kind: 'err', text: '失败：' + (err && typeof err === 'object' && err.message ? err.message : String(err || '未知错误')) })
         }
-        writeOp('POST', '/api/offers/' + encodeURIComponent(offer.id) + '/free-quota', { quota: quota }).then(function (res) {
+        // 取消配额必须把 payload 发成 null（不是 {quota:null}）：daemon 的
+        // `ctx.body?.quota ?? ctx.body ?? null` 遇到 {quota:null} 会把整个 body 当作配额，
+        // 于是 normalizeQuota 失败、报「配额需要包含一个不小于 0 的上限」——清空永远保存不了。
+        var payload = quota === null ? null : { quota: quota }
+        writeOp('POST', '/api/offers/' + encodeURIComponent(offer.id) + '/free-quota', payload).then(function (res) {
           if (res && res.ok) {
             notify({
               kind: 'ok',
