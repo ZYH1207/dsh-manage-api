@@ -1930,6 +1930,15 @@ try {
     /\.gw-pick-site\{color:var\(--text\)/.test(clientSrc) && /\.gw-pick-sep\{color:var\(--faint\)\}/.test(clientSrc)
   if (cssOk) ok('站点 / 分组两段有配套间距与省略样式')
   else fail('站点 / 分组样式', 'EXTRA_CSS 缺 gw-pick / gw-pick-site / gw-pick-sep')
+
+  // 失败行只说「失败」等于把排查推给控制台：要写清是哪家站、什么原因、试了几家，
+  // 以及「失败是网关自己拦的」和「站点真的挂了」的区别（老 daemon 没有 failures 也要能渲染）
+  const outcomeOk =
+    /function gatewayOutcomeCell\(row, ok\)/.test(gwSrc) &&
+    /row\.failures/.test(gwSrc) && /gatewayBlocked/.test(gwSrc) && /request-scoped/.test(gwSrc) &&
+    /这条日志是旧版本记的/.test(gwSrc)
+  if (outcomeOk) ok('失败行写清失败原因（站点 + 原因 + 试了几家 + 是否网关拦下），老日志有兜底文案')
+  else fail('失败行原因', 'gatewayOutcomeCell 缺 failures / gatewayBlocked / request-scoped / 老日志兜底')
 } catch (err) {
   fail('最近请求表', String(err && err.message ? err.message : err))
 }
