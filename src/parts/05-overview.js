@@ -112,6 +112,22 @@ function OverviewStats(props) {
       break
     }
   }
+  // 卡片副行口径（对齐网页端 overviewCardItems）：
+  // 「站点 17 / 在售 11」「16 条里 4 条没定价」「2 个模型 / 共 3 个」——
+  // 只报一个总数，卡片的数字和下面的站点速览、比价表对不上时就像数据丢了。
+  // 这些都是 daemon 0.4 在 summary 里算好的口径（providerTotal 才是全部站点数，
+  // providerCount 只数「有在售付费供给」的站）；老 daemon 没有这些字段时退回原样。
+  var sitesValue = s.providerTotal === undefined ? providers.length : s.providerTotal
+  var sitesSub = s.providerCount === undefined ? '' : '在售 ' + s.providerCount
+  var offersValue = s.offerCount === undefined ? props.offerCount : s.offerCount
+  var offersSub = ''
+  if (typeof s.pricedCount === 'number' && typeof offersValue === 'number') {
+    offersSub = offersValue > s.pricedCount
+      ? '已定价 ' + s.pricedCount + ' · 待定价 ' + (offersValue - s.pricedCount)
+      : '全部已定价'
+  }
+  var comparableSub = typeof s.modelCount === 'number' ? '共 ' + s.modelCount + ' 个模型' : '个模型'
+
   var totalCny = lastPoint ? lastPoint.total : overviewBalanceCny(providers, fx)
   var withBalance = (monitor.kpi && Number(monitor.kpi.withBalance)) || (lastPoint ? Object.keys(lastPoint.perProvider || {}).length : 0)
   var providerCount = (monitor.kpi && Number(monitor.kpi.providerCount)) || providers.length
@@ -141,10 +157,10 @@ function OverviewStats(props) {
     { className: 'stats' },
     monitorKpiCard('ov-sites', {
       k: '站点',
-      // summary.providerCount 是「有付费供给的站」（比价汇总口径），会和站点页的
-      // 全量站点数对不上——这里一律用全部站点数（providers.length）。
-      v: providers.length,
-      sub: '',
+      // 主数字用全部站点数（providerTotal），副行标「在售 N」——summary.providerCount
+      // 是「有付费供给的站」（比价汇总口径），两个数并排放才解释得通。
+      v: sitesValue,
+      sub: sitesSub,
       ic: 'servers',
       tint: 'tint-muted',
       hint: '站点总数（含只有免费模型的站）',
@@ -162,8 +178,8 @@ function OverviewStats(props) {
     h(OverviewSpendCard, { settings: settings, data: props.spendData }),
     monitorKpiCard('ov-offers', {
       k: '模型供给',
-      v: s.offerCount === undefined ? props.offerCount : s.offerCount,
-      sub: '',
+      v: offersValue,
+      sub: offersSub,
       ic: 'layers',
       tint: 'tint-accent',
       hint: '在役模型供给条数',
@@ -171,7 +187,7 @@ function OverviewStats(props) {
     monitorKpiCard('ov-comparable', {
       k: '可横向比较',
       v: s.comparableCount === undefined ? '—' : s.comparableCount,
-      sub: '个模型',
+      sub: comparableSub,
       ic: 'columns',
       tint: 'tint-muted',
       hint: '有两个及以上站点在卖、能直接比价的模型数',

@@ -926,12 +926,22 @@ try {
         fail('概览页有「余额概览 / 实时流量」，且排在需要关注之前', JSON.stringify({ chartPos, flowPos, issuesPos }))
       }
 
-      // 站点数口径：概览卡片与横幅都用全量 providers.length（曾误用比价汇总的
-      // summary.providerCount，只算有付费供给的站，和站点页对不上）
+      // 站点数口径：概览卡片的主数字必须是全量站点数（providerTotal，daemon 0.4 才下发），
+      // 不能拿比价汇总的 summary.providerCount 当站点数——那个只算有付费供给的站，
+      // 和下面的站点速览对不上。它现在只允许出现在副行「在售 N」里。
       const srcAll = await readFile(join(root, 'lib', 'client.js'), 'utf8')
-      const sitesFixed = !srcAll.includes("snap.summary.providerCount + ' 个站点'") && srcAll.includes('v: providers.length')
-      if (sitesFixed) ok('概览站点数用全量 providers.length（与站点页一致）')
-      else fail('概览站点数用全量 providers.length', '横幅或卡片仍在用 summary.providerCount')
+      const sitesFixed =
+        !srcAll.includes("snap.summary.providerCount + ' 个站点'") &&
+        srcAll.includes('s.providerTotal === undefined ? providers.length : s.providerTotal') &&
+        srcAll.includes("'在售 ' + s.providerCount")
+      if (sitesFixed) ok('概览站点数用全量 providerTotal，副行才写「在售 N」')
+      else fail('概览站点数用全量 providerTotal', '横幅或卡片仍在用 summary.providerCount 当站点数')
+      // 卡片副行必须写清「里外口径」：只报一个数（站点 2 / 供给 17）时，
+      // 用户没法判断被忽略名单、暂停站点、没定价的供给各自藏了多少。
+      const ovSubOk = ov.includes('在售 10') && ov.includes('全部已定价') && ov.includes('共 7 个模型')
+      if (ovSubOk) ok('概览卡片副行写清口径（在售 N / 已定价·待定价 / 共 N 个模型）')
+      else fail('概览卡片副行写清口径', ov.slice(0, 240))
+
       if (gw.indexOf('模型接入') >= 0 && gw.indexOf('模型接入') < gw.indexOf('最近请求')) ok('接入页顺序：模型接入在最近请求之前')
       else fail('接入页顺序：模型接入在最近请求之前', gw.slice(0, 160))
     } catch (err) {

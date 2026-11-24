@@ -33,6 +33,21 @@ function decisionStatus(candidate) {
   return { label: '可用', cls: 'ok' }
 }
 
+/** 今日实测命中率（对齐网页端 liveHitHint）：网关逐单记账算出的口径，
+ *  说明下面「命中率」列里标「实测」的那些数是按什么算的——探针只用来判断站点支不支持缓存。
+ *  没有今日样本时不写 0%，否则用户会以为站点一点缓存都不命中。 */
+function decisionLiveHitText(state) {
+  var live = (state && state.cacheLive) || {}
+  var requests = Number(live.requests) || 0
+  if (!requests) {
+    return '今天还没有经过网关的请求：命中率先按探针 / 全局先验折算，下一条请求开始就是实测值。'
+  }
+  var pct = Math.round((Number(live.hitRate) || 0) * 100)
+  return '今天的实测命中率：' + pct + '%（' + fmtInt(requests) + ' 单 · 缓存读 ' +
+    fmtTokenCount(live.cachedTokens) + ' / 计费输入 ' + fmtTokenCount(live.billedTokens) +
+    '）——下面「命中率」列标「实测」的就是这个口径逐单算的，探针值只用来判断站点支不支持缓存。'
+}
+
 function decisionPriceText(cny, settings) {
   if (typeof pricingPriceText === 'function') return pricingPriceText(cny, settings)
   return fmtMoney(cny)
@@ -643,6 +658,7 @@ function DecisionView(props) {
           h('div', { className: 'grow' }, h('div', { className: 'name' }, '保存失败'), h('div', { className: 'desc' }, saveError)),
         )
       : null,
+    h('p', { className: 'hint' }, decisionLiveHitText(state)),
     h('p', { className: 'hint' }, '默认按「有效成本 = 混合价 ÷ 质量」排序：混合价按输入/输出占比加权，输入价再按实测缓存命中率打折（命中越多越便宜，折扣系数默认 0.9）；质量 = 可靠度 × 体验分。用 ↑↓ 手动调整「可用」那几条的先后——不可信的站不会因为你拖它而排到前面。'),
     h(
       'p',
