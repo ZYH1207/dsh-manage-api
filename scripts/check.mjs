@@ -800,6 +800,35 @@ try {
       onGoTab() {},
       onReload() {},
     })
+    // 今日实测命中率：决策页得自己讲清楚「命中率」列里标「实测」的那些数从哪来
+    // （网关逐单记账），否则用户只能猜它和探针值是不是一回事。没有今日样本时
+    // 不能写 0%，要说明「先按先验折算」。
+    const liveFixture = {
+      ...fixtureState,
+      state: { ...fixtureState.state, cacheLive: { requests: 12, cachedTokens: 3400000, billedTokens: 3700000, hitRate: 0.919 } },
+    }
+    const liveText = textOf(
+      internals.DecisionView({
+        ...viewPropsOf(),
+        api: { ...viewPropsOf().api, state: liveFixture },
+        state: liveFixture,
+      }),
+    )
+    if (liveText.includes('今天的实测命中率：92%') && liveText.includes('12 单')) {
+      ok('决策页写出今日实测命中率（与「实测」列同口径）')
+    } else {
+      fail('决策页实测命中率', liveText.slice(0, 220))
+    }
+    const idleFixture = { ...fixtureState, state: { ...fixtureState.state, cacheLive: { requests: 0, hitRate: null } } }
+    const idleText = textOf(
+      internals.DecisionView({ ...viewPropsOf(), api: { ...viewPropsOf().api, state: idleFixture }, state: idleFixture }),
+    )
+    if (idleText.includes('今天还没有经过网关的请求') && !idleText.includes('实测命中率：0%')) {
+      ok('没有今日样本时说明「先按先验折算」，不写 0%')
+    } else {
+      fail('今日无样本时的命中率文案', idleText.slice(0, 220))
+    }
+
     const envelopeCases = [
       ['比价子页解出信封里的 offers', () => internals.PricesView(viewPropsOf()), 'deepseek-v4.1-flash'],
       ['决策子页解出信封里的模型名', () => internals.DecisionView(viewPropsOf()), 'deepseek-v4.1-flash'],
