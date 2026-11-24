@@ -118,8 +118,13 @@ function probesDetail(score) {
             probesPct(score.truncationRate) +
             '×0.3 + 计费正常 ' +
             probesPct(score.billingRate) +
-            '×0.2',
+            '×0.2（没证据的项不参与，按剩余项重新归一）',
         ),
+      ),
+      h(
+        'div',
+        { className: 'detail-line dim' },
+        '计费正常只认同一请求里的证据：缓存请求扣掉命中后仍远超实际请求规模，才算多收钱。站点自报的输入规模只作展示——它可能只是带了一段很长的系统提示，每次全命中缓存时几乎不花钱，别拿它来判断站点黑不黑。',
       ),
       h(
         'div',
@@ -143,9 +148,14 @@ function probesDetail(score) {
       h(
         'div',
         { className: 'detail-line' },
-        '质量 ',
+        '可靠度 ',
         h('b', null, probesFixed(score.quality)),
         h('span', { className: 'dim' }, '= 可用率 × 完整性，低于 0.8 就不参与路由'),
+      ),
+      h(
+        'div',
+        { className: 'detail-line dim' },
+        '决策页显示的是「质量 = 可靠度 × 体验分」：体验分按同模型在售供给的中位折算首字与速度（1.00 = 中位水平，探针档封顶 1.00）。排队用的是「有效成本 = 混合价 ÷ 质量」，所以快一倍等于有效成本减半。',
       ),
       h(
         'div',
