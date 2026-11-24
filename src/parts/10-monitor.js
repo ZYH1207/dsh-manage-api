@@ -205,7 +205,80 @@ function monitorDaySeries(usage, days) {
   })
 }
 
-/** 每个站点一份视图：Key、供给、已定价数、分组倍率、折人民币余额。 */
+/** 站点卡上的分组：以 **Key** 为单一真源（daemon 0.4 起的约定）。
+ *
+ *  为什么不能再从供给行反推：换过分组的 Key，旧行还挂在旧分组上（`syncOffers` 的去重键
+ *  是「分组 + 上游模型名」，换组后老行不会被覆盖），于是卡片把「默认分组」和真分组
+ *  并列显示、还把未指定算成一个分组；快手还出现过同一把 Key 下「默认分组 + 真分组」两个胶囊。
+ *
+ *  三个真源里挑一个当准：provider.siteGroups（站点公布的，常常二三十个，用户只买了其中几个）
+ *  → 不用；offer.group（落价快照，可能滞后）→ 只用来附带倍率；credential.group → 用它。
+ *
+ *  倍率按「行 → Key 分组倍率 → 站点公布」三层回落，与网页版 groupChipTag 同序：
+ *  行上一致就显示行上的；不一致显示「混合」；整档 0 价显示 ×0（不要写「免费/未落价」）；
+ *  行上查不到再退到这把 Key 在站点侧配的倍率，最后退到站点公布的分组倍率。
+ */
+function monitorKeyGroupsOf(view, provider) {
+  var keys = Array.isArray(view.credentials) ? view.credentials : []
+  var byName = {}
+  keys.forEach(function (key) {
+    var name = String((key && key.group) || '').trim()
+    if (!name) return
+    if (!byName[name]) byName[name] = { name: name, keyRates: [], keyCount: 0 }
+    byName[name].keyCount += 1
+    var rate = monitorNum(key && key.tokenRate)
+    if (rate !== null) byName[name].keyRates.push(rate)
+  })
+  var norm = function (s) { return String(s || '').trim().replace(/\s+/g, ' ').toLowerCase() }
+  var rows = Array.isArray(view.groups) ? view.groups : []
+  var published = Array.isArray(provider && provider.siteGroups) ? provider.siteGroups : []
+  return Object.keys(byName).map(function (name) {
+    var acc = byName[name]
+    // ① 行上的倍率：同名分组的所有在售行
+    var hitRows = rows.filter(function (row) { return norm(row.label) === norm(name) })
+    var rates = hitRows.map(function (row) { return monitorNum(row.ratio) }).filter(function (v) { return v !== null })
+    var mixed = false
+    for (var i = 1; i < rates.length; i++) if (Math.abs(rates[i] - rates[0]) > 0.0001) mixed = true
+    var ratio = null
+    var source = ''
+    if (rates.length) {
+      ratio = rates[0]
+      source = 'rows'
+    } else if (acc.keyRates.length) {
+      // ② 站点给这把 Key 配的倍率（令牌列表里带的分组倍率）
+      ratio = acc.keyRates[0]
+      source = 'key'
+    } else {
+      // ③ 站点公布的分组倍率（还没落到价格）
+      var pub = published.filter(function (g) { return g && norm(g.name || g.group) === norm(name) })
+      var pubRate = pub.map(function (g) { return monitorNum(g.rate != null ? g.rate : g.ratio) }).filter(function (v) { return v !== null })
+      if (pubRate.length) {
+        ratio = pubRate[0]
+        source = 'site'
+      }
+    }
+    return {
+      key: name,
+      name: name,
+      label: name,
+      ratio: ratio,
+      mixed: mixed,
+      free: ratio === 0,
+      source: source,
+      keyCount: acc.keyCount,
+      offerCount: hitRows.length,
+    }
+  }).sort(function (a, b) {
+    if (a.ratio === null && b.ratio === null) return a.name.localeCompare(b.name)
+    if (a.ratio === null) return 1
+    if (b.ratio === null) return -1
+    return a.ratio - b.ratio
+  })
+}
+
+/** 每个站点一份「落价分组」表：行上的 offer.group，倍率优先取行上的 ratio，没有回落站点原价。
+ *  注意：这**不是**站点卡上那个「N 个分组」——那个按 Key 统计（见 monitorKeyGroupsOf）。
+ *  两者不一致说明有行的分组还停在改 Key 之前，去站点页工具栏点「整理分组」即可对齐。 */
 function monitorBuildViews(state) {
   var fx = monitorFx(state.settings)
   var credBy = {}
@@ -1999,6 +2072,51 @@ function MonitorTokenForm(props) {
     h('button', { type: 'button', className: 'primary tiny', disabled: busy, onClick: save }, busy ? '保存中…' : '保存令牌'))
 }
 
+/** 整理分组（跨站）：先 dry-run 预览，用户确认后再 apply。
+ *  daemon 的 POST /api/groups/repair 默认只预览：返回待迁移的行（分组和所属 Key 不一致）
+ *  与同站同模型的重复行；带 `{ apply: true }` 才落库。这里把预览折成一句中文放进确认条，
+ *  用户点确认才真的执行——不动数据就不弹确认。 */
+function runGroupsRepair(ctx) {
+  ctx.run('groups-repair', '分组已整理', function () {
+    return writeOp('POST', '/api/groups/repair', {}).then(function (res) {
+      if (!res || !res.ok) return res
+      var report = (res.summary && res.summary.groupsRepair) || {}
+      var moves = Array.isArray(report.moves) ? report.moves : []
+      var dupes = Array.isArray(report.duplicates) ? report.duplicates : []
+      var orphans = Number(report.orphanOffers) || 0
+      if (!moves.length && !dupes.length && !orphans) {
+        ctx.notify('分组都对得上，没有重复行')
+        return { ok: true }
+      }
+      var lines = []
+      if (moves.length) {
+        var byProvider = {}
+        moves.forEach(function (move) {
+          var key = move.provider || move.providerId || '未知站点'
+          byProvider[key] = (byProvider[key] || 0) + 1
+        })
+        lines.push(Object.keys(byProvider).map(function (name) { return name + ' ' + byProvider[name] + ' 条' }).join('、') + ' 的分组和所属 Key 不一致')
+      }
+      if (dupes.length) lines.push(dupes.length + ' 组同站同模型的重复行')
+      if (orphans) lines.push(orphans + ' 条供给没挂 Key')
+      var text = lines.join('；') + '。对齐分组不会改变价格（只把行挪到 Key 所在的分组并合并重复行），确认执行？'
+      if (typeof ctx.askConfirm !== 'function') {
+        ctx.notify(text)
+        return { ok: true }
+      }
+      if (!ctx.askConfirm(text, function () {
+        ctx.run('groups-repair', '分组已整理', function () {
+          return writeOp('POST', '/api/groups/repair', { apply: true })
+        })
+      })) return { ok: true }
+      ctx.run('groups-repair', '分组已整理', function () {
+        return writeOp('POST', '/api/groups/repair', { apply: true })
+      })
+      return { ok: true }
+    })
+  })
+}
+
 function monitorSiteCard(view, ctx) {
   var p = view.provider
   var id = p.id
@@ -2006,8 +2124,11 @@ function monitorSiteCard(view, ctx) {
   var modalPane = ctx.modal && ctx.modal.id === id ? ctx.modal.pane : ''
   var expanded = !!ctx.groupOpen[id]
   // 分组倍率统计：从本站供给聚合（数量 / 统一倍率 / 混合 / 站点值 / 自定义 / 胶囊配色）
+  // 这是「落价分组」，给分组倍率窗格与按组统计用，不从它推卡片上的分组数。
   var groups = monitorGroupStatsOf(ctx.offers || [], id)
-  var moreGroups = Math.max(0, groups.length - 6)
+  // 卡片上显示的分组：按 Key 统计（daemon 0.4 起的单一真源），空分组不计数、不显示「默认分组」
+  var keyGroups = monitorKeyGroupsOf(view, p)
+  var moreGroups = Math.max(0, keyGroups.length - 6)
   var hasToken = !!p.hasAdminToken
   var tokenBroken = p.tokenStatus === 'invalid'
   var openUrl = p.siteUrl || p.baseUrl || ''
@@ -2183,20 +2304,31 @@ function monitorSiteCard(view, ctx) {
           title: p.adminTokenTail ? '令牌尾号 …' + p.adminTokenTail : '未填站点令牌',
           onClick: function () { ctx.openModal(id, 'token') },
         }, hasToken ? '更换' : '填写'))),
-    groups.length ? h('div', { className: 'prov-groups' },
-      h('div', { className: 'k' }, '分组'),
+    keyGroups.length ? h('div', { className: 'prov-groups' },
+      h('div', { className: 'k' }, '分组', h('span', { className: 'sub' }, '按 Key · ' + keyGroups.length + ' 个')),
       h('div', { className: 'prov-group-chips' },
-        (expanded ? groups : groups.slice(0, 6)).map(function (g) {
+        (expanded ? keyGroups : keyGroups.slice(0, 6)).map(function (g) {
           // 与网页版一致：胶囊底色按模型系列（vchip-*），组名在前，后面跟倍率或「混合」。
+          // 整档 0 价写 ×0（用户明确要求：不要写「免费/未落价」，0 也是倍率）；
+          // 三层都拿不到才写「未落价」，并用 title 说明是站点评测还没给这把 Key 配倍率。
+          var note = ''
           var tone = monitorRatioTone(g.ratio)
-          var note = g.mixed ? '混合' : monitorNum(g.ratio) === null ? '' : '×' + Number(g.ratio).toFixed(2)
+          var noteTitle = ''
+          if (g.mixed) note = '混合'
+          else if (monitorNum(g.ratio) !== null && g.ratio === 0) note = '×0'
+          else if (monitorNum(g.ratio) !== null) note = '×' + Number(g.ratio).toFixed(2)
+          else note = '未落价'
+          if (g.source === 'key') noteTitle = '这是站点给这把 Key 配的倍率，还没落到价格上'
+          else if (g.source === 'site') noteTitle = '这是站点公布的分组倍率，还没落到价格上'
+          else if (g.source === 'rows' && g.mixed) noteTitle = '这个分组下的供给倍率不一致（多半是换分组前的旧行），点站点页工具栏「整理分组」可对齐'
+          else if (!g.source) noteTitle = '站点评测还没给这把 Key 配上倍率；可以在「应用分组」里选一下'
           return h('span', {
             key: 'grp' + g.key,
             className: 'group-chip' + (g.chipClass ? ' ' + g.chipClass : ''),
-            title: g.label,
+            title: g.label + (noteTitle ? ' · ' + noteTitle : ''),
           },
             g.name || '未分组',
-            note ? h('span', { className: 'chip-note' + (tone && !g.mixed ? ' ratio-tone ' + tone : '') }, ' ' + note) : null)
+            note ? h('span', { className: 'chip-note' + (tone && !g.mixed && g.ratio !== 0 ? ' ratio-tone ' + tone : '') }, ' ' + note) : null)
         }),
         moreGroups > 0 ? h('button', {
           type: 'button', className: 'group-chip group-more', onClick: function () { ctx.toggleGroups(id) },
@@ -2204,7 +2336,17 @@ function monitorSiteCard(view, ctx) {
     h('div', { className: 'prov-actions' },
       act('login', monitorLoginIcon(14), '账号登录', '用站点后台账号密码登录，自动获取令牌并识别系别', function () { ctx.openModal(id, 'login') }, modalPane === 'login'),
       act('pick', Icon('layers', { size: 14 }), '应用分组', '选你实际买的分组，倍率立刻落到这把 Key 的模型上', function () { ctx.openModal(id, 'pick') }, modalPane === 'pick'),
-      actPost('sync', Icon('refresh', { size: 14 }), '一键同步', '重新拉这个站的模型列表', '/sync', '已同步「' + name + '」'),
+      // 整理分组：把「行上的分组」对齐到「Key 上的分组」，并合并同站同模型的重复行。
+      // 这是一个跨站动作（daemon 一次整理全部站点），所以不能走 actPost（它只发一个站）。
+      act('repair', Icon('columns', { size: 14 }), '整理分组', '预览后把供给的分组对齐到 Key，并合并同站同模型的重复行', function () { runGroupsRepair(ctx) }),
+      // 一键同步 = daemon 0.4 的完整同步六阶段（站点自述/价目表/令牌/模型/落价/余额）。
+      // 没有后台令牌的站会跳过令牌阶段，其余照跑——它本来就拿不到那块数据。超时给足 120s：
+      // 六阶段里要连站点拉 channels/广场，比只拉模型列表慢一个量级。
+      act('sync', Icon('refresh', { size: 14 }), '完整同步', '站点自述、价目表、令牌、模型、落价口径、余额一次跑完（比只拉模型列表全得多）', function () {
+        ctx.run('sync:' + id, '已完整同步「' + name + '」', function () {
+          return writeOp('POST', '/api/providers/' + encodeURIComponent(id) + '/full-sync', {})
+        })
+      }),
       act('keys', Icon('key', { size: 14 }), '密钥', '查看这个站的 Key', function () { ctx.openModal(id, 'keys') }, modalPane === 'keys'),
       act('rates', Icon('columns', { size: 14 }), '分组倍率', '站点公布的分组与倍率', function () { ctx.openModal(id, 'rates') }, modalPane === 'rates'),
       actPost('balance', Icon('wallet', { size: 14 }), '查余额', '重新读一次站点余额', '/balance', '已刷新「' + name + '」的余额'),
