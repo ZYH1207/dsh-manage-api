@@ -1,6 +1,6 @@
 {
   "name": "dsh-manage-api",
-  "version": "0.25.0",
+  "version": "0.26.0",
   "description": "ManageAPI for DeepSeek Harness: native settings panel, daemon lifecycle, live usage and traffic feedback.",
   "repository": {
     "type": "git",
@@ -50,7 +50,7 @@
     "node": ">=20"
   },
   "peerDependencies": {
-    "manage-api": "^0.3.0"
+    "manage-api": "^0.4.0"
   },
   "peerDependenciesMeta": {
     "manage-api": {

@@ -15,10 +15,11 @@ function decisionBlockedLabel(blocked) {
   return label + ' · 冷却中'
 }
 
-/** 与网页版 decisionState() 同序同文案：tooSlow → 放行标记 → blocked → 状态机。 */
+/** 与网页版 decisionState() 同序同文案：放行标记 → blocked → 状态机。
+ *  daemon 0.4 起整条「首字上限」链路已删除：快慢按同模型中位折成体验分乘进质量，
+ *  候选里不再有 tooSlow，这一档保留在这里只会永远不触发、误导读者。 */
 function decisionStatus(candidate) {
   if (!candidate) return { label: '未探测', cls: '' }
-  if (candidate.tooSlow) return { label: '太慢', cls: 'warn' }
   var passed = candidate.routable && candidate.probeOk === false
   function tag(label, cls) {
     return { label: passed ? label + ' · 已放行' : label, cls: passed ? 'warn' : cls }
@@ -233,7 +234,7 @@ function DecisionUntrustedSwitch(props) {
             h(
               'div',
               { className: 'desc' },
-              '它们仍然按「价格 ÷ 质量」排序——质量差一半，成本就翻倍，只有便宜到足够多才会被选中。首字上限仍然独立生效。如果你更在意输出是否可信，把这个开关关掉。',
+              '它们仍然按「价格 ÷ 质量」排序——质量差一半，成本就翻倍，只有便宜到足够多才会被选中。快慢由质量里的体验分折算，不受这个开关影响。如果你更在意输出是否可信，把这个开关关掉。',
             ),
           ),
         )

@@ -153,10 +153,7 @@ function pricingCostCell(row, settings) {
 
 function pricingBadges(row, score, settings) {
   var out = []
-  var maxTtft = Number(settings && settings.maxTtftMs) || 0
-  var tooSlow = maxTtft > 0 && score && typeof score.ttftMs === 'number' && score.ttftMs > maxTtft
-  if (tooSlow) out.push(h(Badge, { key: 'slow', tone: 'warn' }, '超时'))
-  else if (score && score.probeTrusted === false) out.push(h(Badge, { key: 'trust', tone: 'warn' }, '可疑'))
+  if (score && score.probeTrusted === false) out.push(h(Badge, { key: 'trust', tone: 'warn' }, '可疑'))
   if (row.perCall) out.push(h(Badge, { key: 'call' }, '按次'))
   return out
 }

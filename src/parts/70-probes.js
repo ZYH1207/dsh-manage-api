@@ -409,9 +409,7 @@ function ProbesView(props) {
 
   var interval = draft.probeIntervalMinutes === undefined ? Number(settings.probeIntervalMinutes) || 0 : Number(draft.probeIntervalMinutes)
   var savedMaxAge = draft.scoreMaxAgeHours === undefined ? Number(settings.scoreMaxAgeHours) || 6 : Number(draft.scoreMaxAgeHours)
-  var savedMaxTtft = draft.maxTtftMs === undefined ? Number(settings.maxTtftMs) || 0 : Number(draft.maxTtftMs)
   var maxAgeText = edits.age === undefined ? String(savedMaxAge) : edits.age
-  var maxTtftText = edits.ttft === undefined ? String(savedMaxTtft) : edits.ttft
 
   function clearEdit(key) {
     setEdits(function (prev) {
@@ -427,14 +425,6 @@ function ProbesView(props) {
     if (!isFinite(hours) || hours < 1 || hours > 72) return
     if (hours === savedMaxAge) return
     saveSetting({ scoreMaxAgeHours: hours }, '评分有效期改为 ' + hours + ' 小时')
-  }
-
-  function commitMaxTtft(event) {
-    var ms = Number(edits.ttft === undefined ? event.target.value : edits.ttft)
-    clearEdit('ttft')
-    if (!isFinite(ms) || ms < 0 || ms > 60000) return
-    if (ms === savedMaxTtft) return
-    saveSetting({ maxTtftMs: ms }, ms > 0 ? '首字超过 ' + ms + 'ms 的供给将被跳过' : '已取消首字延迟限制')
   }
 
   function editsOnChange(key) {
@@ -629,31 +619,11 @@ function ProbesView(props) {
           }),
           '小时',
         ),
-        h(
-          'label',
-          { className: 'field-inline' },
-          '首字上限',
-          h('input', {
-            type: 'number',
-            min: '0',
-            max: '60000',
-            step: '500',
-            value: maxTtftText,
-            disabled: savingSettings,
-            style: { width: '82px' },
-            title: '0 ~ 60000ms；回车或移开焦点才保存',
-            onChange: editsOnChange('ttft'),
-            onBlur: commitMaxTtft,
-            onKeyDown: commitOnEnter(commitMaxTtft),
-          }),
-          'ms',
-        ),
-        h('span', { className: 'hint', style: { margin: 0 } }, '0 = 不限；超过上限的供给不参与路由'),
       ),
       h(
         'div',
         { className: 'hint', style: { marginTop: '8px' } },
-        '有效期决定「允许错过几轮探测」：最近一次有效证据（探针或真实调用）超过它就判过期。探测间隔不能超过有效期的一半，否则供给会在两轮探测之间整段过期。',
+        '有效期决定「允许错过几轮探测」：最近一次有效证据（探针或真实调用）超过它就判过期。探测间隔不能超过有效期的一半，否则供给会在两轮探测之间整段过期。首字与速度不设上限：快慢按同模型中位折成体验分乘进质量，探针档封顶 1.00。',
       ),
     ),
     notice
