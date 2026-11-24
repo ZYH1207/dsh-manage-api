@@ -504,7 +504,20 @@
       ]
 
       var logRows = []
-      var recent = routing.slice().reverse().slice(0, 200)
+      // daemon 的 /api/state 已经把 routing 按时间倒序（server.js: slice(-40).reverse()）。
+      // 以前这里又 reverse 了一次，于是「最近请求」把最老的排在最上面，新请求反而落到表格
+      // 底部（滚动区外），看着就像「数据不是最新的、点刷新没反应」。这里显式按时间倒序，
+      // 不依赖上游给的顺序。
+      var recent = routing
+        .slice()
+        .sort(function (a, b) {
+          var ta = a && a.ts ? new Date(a.ts).getTime() : 0
+          var tb = b && b.ts ? new Date(b.ts).getTime() : 0
+          if (!isFinite(ta)) ta = 0
+          if (!isFinite(tb)) tb = 0
+          return tb - ta
+        })
+        .slice(0, 200)
       for (var r = 0; r < recent.length; r++) {
         var row = recent[r]
         if (!row) continue
@@ -538,11 +551,20 @@
 
       // 原来这里是「h3 最近请求」塞进表格容器 + 一行 .group-head「路由决策 37 / 40 成功」，
       // 读起来像残留的分区标签；改成页面里其它卡一样的 card + card-head。
+      // 「最新」给到秒：这一行是判断「刷新有没有生效」最直接的锚点，
+      // 只到分钟的话同一分钟内连点两次刷新看起来毫无变化。
+      var gatewayClock = function (iso) {
+        var d = new Date(iso)
+        if (!isFinite(d.getTime())) return '—'
+        var pad = function (n) { return String(n).length < 2 ? '0' + n : String(n) }
+        return pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds())
+      }
+      var newestText = recent.length ? ' · 最新 ' + gatewayClock(recent[0].ts) : ''
       var logBlock = h('div', { className: 'card' },
         h('div', { className: 'card-head' },
           h('div', null,
             h('h3', null, '最近请求'),
-            h('div', { className: 'meta' }, '按时间倒序 · 最近 ' + recent.length + ' 条 · 成功 ' + okCount + ' / ' + routing.length)),
+            h('div', { className: 'meta' }, '按时间倒序 · 最近 ' + recent.length + ' 条' + newestText + ' · 成功 ' + okCount + ' / ' + routing.length)),
           h('span', { className: 'hint', style: { margin: 0 } }, '站点 / 分组 = 这次请求实际选中的供给')),
         h('div', { className: 'table-wrap' }, logTable),
       )

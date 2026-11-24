@@ -1949,6 +1949,17 @@ try {
     /这条日志是旧版本记的/.test(gwSrc)
   if (outcomeOk) ok('失败行写清失败原因（站点 + 原因 + 试了几家 + 是否网关拦下），老日志有兜底文案')
   else fail('失败行原因', 'gatewayOutcomeCell 缺 failures / gatewayBlocked / request-scoped / 老日志兜底')
+
+  // daemon 的 /api/state 已经按时间倒序（server.js: `(db.routing || []).slice(-40).reverse()`）。
+  // 客户端以前又 reverse 了一次，于是「最近请求」把最老的排在最上面、新请求沉到底部
+  // （滚动区外），表现就是「数据不是最新的、点刷新没反应」。现在显式按 ts 倒序，不依赖上游顺序。
+  const orderOk =
+    !/routing\.slice\(\)\.reverse\(\)/.test(gwSrc) &&
+    /var recent = routing/.test(gwSrc) &&
+    /\.sort\(function \(a, b\) \{/.test(gwSrc) &&
+    /newestText/.test(gwSrc) && /gatewayClock\(recent\[0\]\.ts\)/.test(gwSrc)
+  if (orderOk) ok('「最近请求」不再二次 reverse：显式按时间倒序，表头给出「最新 HH:MM:SS」')
+  else fail('最近请求排序', '还在 routing.slice().reverse()，或没有按 ts 排序 / 最新时间锚点')
 } catch (err) {
   fail('最近请求表', String(err && err.message ? err.message : err))
 }
