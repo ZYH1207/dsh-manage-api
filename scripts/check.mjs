@@ -2216,6 +2216,59 @@ try {
   fail('四页对齐', String(err && err.message ? err.message : err))
 }
 
+// ── 站点/登录/决策侧重/分组配色按网页版重排（2026-11-26）──────────────
+try {
+  const monSrc6 = await readFile(join(root, 'src/parts/10-monitor.js'), 'utf8')
+  const pricingSrc6 = await readFile(join(root, 'src/parts/50-pricing.js'), 'utf8')
+  const decSrc6 = await readFile(join(root, 'src/parts/60-decision.js'), 'utf8')
+  const probeSrc6 = await readFile(join(root, 'src/parts/70-probes.js'), 'utf8')
+  const gwSrc6 = await readFile(join(root, 'src/parts/30-gateway.js'), 'utf8')
+  const clientSrc6 = await readFile(join(root, 'lib', 'client.js'), 'utf8')
+
+  const nameOk =
+    /flex:0 1 auto;min-width:4\.2em;max-width:320px/.test(clientSrc6) &&
+    /className: 'prov-tiles prov-tiles--2'/.test(monSrc6) &&
+    !/'prov-tiles prov-tiles--3'/.test(monSrc6)
+  if (nameOk) ok('站点名按内容占位（外链紧贴名字），令牌格并进续期行')
+  else fail('站点名与令牌行', '名字仍撑满整行或令牌格还没并进 .prov-renew')
+
+  const loginOk =
+    /点这里导入登录响应/.test(monSrc6) &&
+    /needSessionImport/.test(monSrc6) &&
+    /showSession/.test(monSrc6)
+  if (loginOk) ok('登录页只在站点要人机验证时才展开「导入登录响应」')
+  else fail('登录页重排', '导入区还是常驻，或没读 needSessionImport')
+
+  const toggleOk = /toggleGroups/.test(monSrc6) && /ghost tiny/.test(monSrc6)
+  if (toggleOk) ok('「N 个分组」右侧有独立的收起/展开按钮')
+  else fail('分组收缩按钮', '仍是第 7 个胶囊兼任开关')
+
+  const modeOk =
+    !/h\('th', null, '模式'\)/.test(pricingSrc6) &&
+    !/seg-mini/.test(pricingSrc6) &&
+    /pricingGroupChipClass\(ctx\.offers/.test(pricingSrc6)
+  if (modeOk) ok('比价页删掉模式列，分组徽章走全局配色函数')
+  else fail('比价页模式列', '模式列/seg-mini 还在，或分组配色仍只看免费池')
+
+  const chipOk =
+    /pricingGroupChipClass/.test(decSrc6) &&
+    /pricingGroupChipClass/.test(probeSrc6) &&
+    /monitorGroupChipClass/.test(gwSrc6) &&
+    /keys\.length === 1/.test(monSrc6)
+  if (chipOk) ok('决策/探针/网关页分组徽章与站点卡同一套配色（全 cn 也上色）')
+  else fail('分组配色全局化', '有页面还在自算颜色')
+
+  const expOk = /probesExperienceLine/.test(probeSrc6) && /体验分/.test(probeSrc6)
+  if (expOk) ok('探针详情写明体验分怎么算（首字 × 速度，按同模型中位）')
+  else fail('探针详情体验分', '详情里没有体验分行')
+
+  const decModeOk = /DecisionModeSwitch/.test(decSrc6) && /决策侧重/.test(decSrc6) && /decisionMode/.test(decSrc6)
+  if (decModeOk) ok('决策页有「决策侧重」三档开关，点击改 settings.decisionMode')
+  else fail('决策侧重', '缺开关或没读 decisionModes')
+} catch (err) {
+  fail('网页版重排对齐', String(err && err.message ? err.message : err))
+}
+
 // ── 结果 ────────────────────────────────────────────────────────────console.log('')
 if (failures.length) {
   console.error(`✗ ${failures.length} 项失败：`)
