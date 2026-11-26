@@ -65,6 +65,21 @@ function probesConfidence(level) {
   return PROBES_CONFIDENCE[level] || PROBES_CONFIDENCE.low
 }
 
+/** 完整性公式：只有测过的项参与、权重按剩余总和归一（与网页 integrityFormula 同口径）。 */
+function probesIntegrityFormula(score) {
+  var parts = [
+    { label: '指纹', rate: score.fingerprintRate, weight: 0.5 },
+    { label: '未截断', rate: score.truncationRate, weight: 0.3 },
+    { label: '计费正常', rate: score.billingRate, weight: 0.2 },
+  ].filter(function (part) { return part.rate !== null && part.rate !== undefined })
+  if (!parts.length) return '= 还没有完整性证据'
+  var total = parts.reduce(function (sum, part) { return sum + part.weight }, 0)
+  var text = parts.map(function (part) {
+    return part.label + ' ' + probesPct(part.rate) + '×' + (part.weight / total).toFixed(2)
+  }).join(' + ')
+  return '= ' + text + (parts.length < 3 ? '（没测到的项不参与）' : '')
+}
+
 /** 展开行：把「质量怎么算的」和「为什么判它可疑」摊开给人看。 */
 function probesDetail(score) {
   if (!score || !score.samples) {
@@ -74,7 +89,12 @@ function probesDetail(score) {
   var reasons = []
   if (probe.fingerprintOk === false) reasons.push('指纹不符：要求精确输出固定内容，返回的不是——模型可能被掉包')
   if (probe.truncated === true) reasons.push('输出被截断：要求数到 120 没数完，上游压低了 max_tokens')
-  if (probe.billingInflated === true) reasons.push('用量虚报：返回的 prompt_tokens 远超实际请求规模')
+  if (probe.billedInputInflated === true) {
+    reasons.push('计费异常：扣掉缓存命中后，上报的输入 token 仍远超实际请求规模')
+  } else if (probe.billingInflated === true && probe.fixedOverheadTokens > 0) {
+    reasons.push('固定开销约 ' + Math.round(probe.fixedOverheadTokens) + ' token：上报值含缓存部分，这段按缓存价计费，不算多收钱')
+  }
+  if (probe.cacheSuspect === true) reasons.push('缓存数据可疑：命中量超过 prompt，或几乎全命中——可能被用来掩盖计费')
   if (score.availability !== null && score.availability !== undefined && score.availability < 0.8) {
     reasons.push('可用率过低（' + probesPct(score.availability) + '）')
   }
@@ -109,22 +129,7 @@ function probesDetail(score) {
         { className: 'detail-line' },
         '完整性 ',
         h('b', null, probesFixed(score.integrity)),
-        h(
-          'span',
-          { className: 'dim' },
-          '= 指纹 ' +
-            probesPct(score.fingerprintRate) +
-            '×0.5 + 未截断 ' +
-            probesPct(score.truncationRate) +
-            '×0.3 + 计费正常 ' +
-            probesPct(score.billingRate) +
-            '×0.2（没证据的项不参与，按剩余项重新归一）',
-        ),
-      ),
-      h(
-        'div',
-        { className: 'detail-line dim' },
-        '计费正常只认同一请求里的证据：缓存请求扣掉命中后仍远超实际请求规模，才算多收钱。站点自报的输入规模只作展示——它可能只是带了一段很长的系统提示，每次全命中缓存时几乎不花钱，别拿它来判断站点黑不黑。',
+        h('span', { className: 'dim' }, probesIntegrityFormula(score)),
       ),
       h(
         'div',
@@ -197,7 +202,9 @@ function probesOfferRows(provider, offers, ctx) {
   offers.forEach(function (offer) {
     var score = ctx.scores[offer.id]
     var status = probesStatus(score && score.status)
-    var hasDetail = Boolean(score && score.samples > 0)
+    // 详情行始终渲染：没样本时 probesDetail 会提示「还没探测过」，
+    // 以前 hasDetail=false 连行都不给点，那句提示永远看不到。
+    var hasDetail = true
     var isOpen = Boolean(ctx.expanded[offer.id])
     var busy = ctx.busyOffer === offer.id
     var statusCell = score && score.blocked
@@ -573,7 +580,7 @@ function ProbesView(props) {
             onClick: runAll,
           },
           Icon('play', { size: 14 }),
-          probingAll ? '探测中…' : '探测全部（最多 5 个）',
+          probingAll ? '探测中…' : '探测全部',
         ),
       ),
       h(

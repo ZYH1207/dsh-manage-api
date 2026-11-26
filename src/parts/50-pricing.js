@@ -139,10 +139,8 @@ function pricingUnitBadge(row) {
 
 /** 综合成本列：按次行显示 /次，按 token 行显示 /百万 token，并带空闲价副行。 */
 function pricingCostCell(row, settings) {
-  if (row.perCall) {
-    var perCall = row.callPriceCny === null || row.callPriceCny === undefined ? '—' : pricingSym(settings) + pricingMoney(row.callPriceCny)
-    return h('div', null, perCall, h('span', { className: 'sub' }, '/次'))
-  }
+  // 按次行不参与比价口径，与网页版一致显示「—」（价格仍可在上面「输入价」列看到）
+  if (row.perCall) return '—'
   var head = pricingPriceText(row.blendedCnyPerMtok, settings)
   var offPeak =
     row.hasOffPeak && row.offPeakBlendedCnyPerMtok !== null && row.offPeakBlendedCnyPerMtok !== undefined
@@ -151,10 +149,20 @@ function pricingCostCell(row, settings) {
   return h('div', null, head, offPeak)
 }
 
+/** 与网页版 cacheHitTitle() 同口径：原始命中率 / 有效样本 / 剔除冷启动 / 收缩说明。 */
+function pricingCacheHitTitle(row) {
+  var parts = []
+  if (typeof row.cacheHitRaw === 'number') parts.push('原始命中率 ' + Math.round(row.cacheHitRaw * 100) + '%')
+  if (row.cacheHitWarmSamples) parts.push(row.cacheHitWarmSamples + ' 单有效样本')
+  if (row.cacheHitColdSamples) parts.push('剔除冷启动 ' + row.cacheHitColdSamples + ' 单')
+  if (row.cacheHitLowConfidence) parts.push('样本偏少，已向全局中位收缩，别当精确值')
+  if (row.cacheHitSource === 'actual' && !parts.length) parts.push('按逐单记账加权算出的实际命中率')
+  return parts.join(' · ')
+}
+
 function pricingBadges(row, score, settings) {
   var out = []
   if (score && score.probeTrusted === false) out.push(h(Badge, { key: 'trust', tone: 'warn' }, '可疑'))
-  if (row.perCall) out.push(h(Badge, { key: 'call' }, '按次'))
   return out
 }
 
@@ -164,12 +172,16 @@ function pricingRowElement(row, ctx) {
   var mode = row.pricingMode === 'ratio' ? 'ratio' : 'manual'
   var busy = ctx.busy
   var lock = busy !== '' && busy !== row.offerId // 别的行在保存：整表只读，避免并发写错乱
-  var cacheCell =
+  var cacheText =
     row.cacheHitRate === null || row.cacheHitRate === undefined ? '—' : Math.round(row.cacheHitRate * 100) + '%'
+  var cacheCell = h('span', { title: pricingCacheHitTitle(row) }, cacheText)
   var groupCell = row.group
     ? h(
         'span',
-        { className: 'badge ' + pricingGroupChipClass(ctx.freeMap, row.providerId, row.group), title: row.group },
+        {
+          className: 'badge ' + pricingGroupChipClass(ctx.freeMap, row.providerId, row.group),
+          title: '这个分组来自该行所属的 Key；同一个模型要挂到另一档套餐，就在站点页给那个分组加一把 Key',
+        },
         row.group,
       )
     : h('span', { style: { color: 'var(--faint)' }, title: '该行的 Key 没有分组' }, '默认')
@@ -232,34 +244,11 @@ function pricingRowElement(row, ctx) {
         ),
       ),
     ),
-    h(
-      'td',
-      { className: 'num' },
-      h('input', {
-        key: row.offerId + ':in:' + mode + ':' + (row.inPrice == null ? '' : row.inPrice),
-        type: 'number',
-        step: '0.001',
-        placeholder: '—',
-        defaultValue: pricingNumberValue(row.inPrice),
-        disabled: lock || mode === 'ratio',
-        title: mode === 'ratio' ? '当前按倍率算，切到「价格」才能填' : '输入单价，失焦保存',
-        onBlur: pricingCommitNumber(ctx, row.offerId, 'inPrice'),
-      }),
-    ),
-    h(
-      'td',
-      { className: 'num' },
-      h('input', {
-        key: row.offerId + ':out:' + mode + ':' + (row.outPrice == null ? '' : row.outPrice),
-        type: 'number',
-        step: '0.001',
-        placeholder: '—',
-        defaultValue: row.perCall ? '' : pricingNumberValue(row.outPrice),
-        disabled: lock || row.perCall || mode === 'ratio',
-        title: row.perCall ? '按次计费不区分输入/输出' : mode === 'ratio' ? '当前按倍率算，切到「价格」才能填' : '输出单价，失焦保存',
-        onBlur: pricingCommitNumber(ctx, row.offerId, 'outPrice'),
-      }),
-    ),
+    // 已定价的供给在本页只读：价格由 core/pricing.js 算好（倍率行 = 基准价 × 倍率，
+    // 手填行 = 站点申报单价），要改去「站点」页。与网页版一致。
+    h('td', { className: 'num', title: '价格由「站点」页的配置算出，比价页只读' }, row.perCall ? '—' : pricingPriceText(row.inCnyPerMtok, settings)),
+    h('td', { className: 'num', title: row.perCall ? '按次计费不区分输入/输出' : '价格由「站点」页的配置算出，比价页只读' }, row.perCall ? '—' : pricingPriceText(row.outCnyPerMtok, settings)),
+    // 行内币种与网页版一致：只读标签，真源是「站点」页卡片的「报价币种」
     h(
       'td',
       null,
@@ -267,28 +256,17 @@ function pricingRowElement(row, ctx) {
         'div',
         { className: 'unit-cell' },
         h(
-          'select',
-          { value: row.currency === 'CNY' ? 'CNY' : 'USD', disabled: lock, title: '单价币种', style: { width: '70px' }, onChange: function (event) { pricingSaveOffer(ctx, row.offerId, { currency: event.target.value }, '币种已切换') } },
-          h('option', { value: 'USD' }, 'USD'),
-          h('option', { value: 'CNY' }, 'CNY'),
+          'span',
+          { className: 'mono', title: '单价币种由「站点」页的「报价币种」决定，比价页只读' },
+          row.currency === 'CNY' ? 'CNY' : 'USD',
         ),
         pricingUnitBadge(row),
       ),
     ),
     h(
       'td',
-      { className: 'num' },
-      h('input', {
-        key: row.offerId + ':ratio:' + mode + ':' + (row.ratio == null ? '' : row.ratio),
-        type: 'number',
-        step: '0.01',
-        placeholder: '倍率',
-        className: 'ratio',
-        defaultValue: pricingNumberValue(row.ratio),
-        disabled: lock,
-        title: mode === 'manual' ? '当前按手填单价算；这里填的倍率要切回「倍率」模式才生效' : '实际价 = 基准价 × 倍率',
-        onBlur: pricingCommitNumber(ctx, row.offerId, 'ratio'),
-      }),
+      { className: 'num', title: '倍率来自站点/分组配置，比价页只读；要改请到「站点」页' },
+      row.ratio === null || row.ratio === undefined ? '—' : String(row.ratio),
     ),
     h('td', { className: 'num' }, row.ttftMs ? String(row.ttftMs) + 'ms' : '—'),
     h('td', { className: 'num' }, pricingCostCell(row, settings)),
@@ -363,7 +341,7 @@ function pricingGroupPanel(group, ctx) {
                 'th',
                 { className: 'num' },
                 '综合成本',
-                h('div', { className: 'sub' }, pricingSym(ctx.settings) + '/M · 按次行 /次'),
+                h('div', { className: 'sub' }, pricingSym(ctx.settings) + '/M'),
               ),
               h('th', { className: 'num' }, '价差'),
             ),
@@ -489,9 +467,9 @@ function pricingUnpricedBlock(unpriced, ctx) {
                   h(
                     'select',
                     {
-                      value: offer.priceUnit === 'per_1k' ? 'per_1k' : offer.priceUnit === 'per_call' ? 'per_call' : 'per_mtok',
+                      value: offer.priceUnit === 'per_1k' ? 'per_1k' : 'per_mtok',
                       disabled: lock,
-                      title: '计价单位：按次 = 输入价填每次请求的价格',
+                      title: '计价单位：每百万 token 或每千 token',
                       style: { width: '64px' },
                       onChange: function (event) {
                         pricingSaveOffer(ctx, offer.id, { priceUnit: event.target.value }, '计价单位已切换')
@@ -499,7 +477,6 @@ function pricingUnpricedBlock(unpriced, ctx) {
                     },
                     h('option', { value: 'per_mtok' }, '/M'),
                     h('option', { value: 'per_1k' }, '/1k'),
-                    h('option', { value: 'per_call' }, '/次'),
                   ),
                   h(
                     'select',
@@ -518,12 +495,12 @@ function pricingUnpricedBlock(unpriced, ctx) {
                     type: 'button',
                     className: 'ghost tiny',
                     disabled: lock,
-                    title: '写成 0 价（manual + 输入/输出 0 + CNY），免费池判定按实际价算',
+                    title: '写成 0 价（手填 + 输入/输出 0），免费池判定按实际价算',
                     onClick: function () {
                       pricingSaveOffer(
                         ctx,
                         offer.id,
-                        { pricingMode: 'manual', ratio: null, inPrice: 0, outPrice: 0, currency: 'CNY' },
+                        { pricingMode: 'manual', ratio: null, inPrice: 0, outPrice: 0 },
                         '已标为免费，去「免费」页看看',
                       )
                     },
@@ -718,7 +695,7 @@ function PricesView(props) {
     h(
       'span',
       { className: 'hint', style: { margin: 0 } },
-      '只影响本面板显示，网关与网页版不受影响',
+      '只影响本面板显示，网关与网页版按它们自己的忽略名单走',
     ),
     h(
       'button',
@@ -741,15 +718,17 @@ function PricesView(props) {
     h(
       'p',
       { className: 'hint' },
-      '价格直接改，失焦即保存。「' +
+      '已定价的供给是只读的：输入/输出价 = 基准价 × 倍率（手填价的行显示站点申报的单价），倍率固定不可改，币种跟随顶栏开关。「' +
         pricingSym(settings) +
-        '/百万 token」是综合成本：输入按 25%、输出按 75% 加权。人民币标价的站按「基准价」页里的汇率折算成美元比较。',
+        '/百万 token」是综合成本，人民币标价的站按「基准价」页里的汇率折算比较。要改价去「站点」页，还没定价的在下面的表格里填。',
     ),
-    h(
-      'p',
-      { className: 'hint' },
-      '改价直接填，失焦即保存；切「倍率 / 价格」模式即时生效（切到「价格」时 daemon 会把当前算出的价格种进输入框）。「标为免费」写成 0 价，免费池判定按实际价算。',
-    ),
+    ignoredCount
+      ? h(
+          'p',
+          { className: 'hint' },
+          '已忽略 ' + ignoredCount + ' 个模型：它们不出现在本面板的比价里。',
+        )
+      : null,
   )
 
   if (!ranked.length) {

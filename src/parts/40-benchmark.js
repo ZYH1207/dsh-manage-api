@@ -7,7 +7,7 @@
      *
      * 写操作（2026-11-02 独立化第四批起全部接通）：单条编辑走 PUT /api/benchmarks
      * （整条 entry 回写）、删除走 DELETE、三种导入（从站 / 广场 / 内置参考价）
-     * 各自的 POST 都在白名单里；「显示币种」和「汇率」走 PATCH /api/settings。
+     * 各自的 POST 都在白名单里；「汇率」走 PATCH /api/settings（显示币种在顶栏统一开关）。
      */
 
     var BENCH_IMPORT_HINT = '从站点导入官方价：优先用「令牌」读该站的「可用渠道」（数据最全，不要求开广场），读不到再回落「模型广场」。只补空缺、不覆盖你已有的条目。'
@@ -145,6 +145,57 @@
       var importProviderPair = React.useState(providers[0] ? providers[0].id : '')
       var importProvider = importProviderPair[0]
       var setImportProvider = importProviderPair[1]
+      var importModePair = React.useState('official')
+      var importMode = importModePair[0]
+      var setImportMode = importModePair[1]
+
+      // 新增基准价表单（网页版同款）：币种必选，保存走 PUT /api/benchmarks
+      var benchAddPair = React.useState(false)
+      var benchAddOpen = benchAddPair[0]
+      var setBenchAddOpen = benchAddPair[1]
+      var addKeyPair = React.useState('')
+      var addKey = addKeyPair[0]
+      var setAddKey = addKeyPair[1]
+      var addInPair = React.useState('')
+      var addIn = addInPair[0]
+      var setAddIn = addInPair[1]
+      var addOutPair = React.useState('')
+      var addOut = addOutPair[0]
+      var setAddOut = addOutPair[1]
+      var addCurrencyPair = React.useState('')
+      var addCurrency = addCurrencyPair[0]
+      var setAddCurrency = addCurrencyPair[1]
+
+      function saveNewBenchmark() {
+        var key = String(addKey || '').trim()
+        if (!key) { setMessage('先填模型名'); return }
+        if (addCurrency !== 'USD' && addCurrency !== 'CNY') { setMessage('新增基准价必须选币种（USD 或 CNY）'); return }
+        var hasIn = String(addIn || '').trim() !== ''
+        var hasOut = String(addOut || '').trim() !== ''
+        if (!hasIn && !hasOut) { setMessage('至少填一个价格'); return }
+        if (benchBusy) return
+        setBenchBusy(true)
+        writeOp('PUT', '/api/benchmarks', {
+          modelKey: key,
+          in: hasIn ? Number(addIn) : null,
+          out: hasOut ? Number(addOut) : null,
+          currency: addCurrency,
+        }).then(function (res) {
+          setBenchBusy(false)
+          if (!res || res.ok === false) { setMessage('新增失败：' + benchErr(res && res.error)); return }
+          setBenchAddOpen(false)
+          setAddKey(''); setAddIn(''); setAddOut(''); setAddCurrency('')
+          setMessage('已新增基准价「' + key + '」')
+          reload()
+        })
+      }
+
+      /** 导入按钮：按模式分流（官方价 / 该站已填价覆盖）。 */
+      function runBenchImportNow() {
+        if (benchBusy) return
+        if (importMode === 'offers') runBenchImport('plaza')
+        else runBenchImport('import')
+      }
 
       /**
        * 哪些基准 key 被「声明了报价币种的站点」引用，以及那些站点声明的是什么币。
@@ -175,22 +226,49 @@
         [offers, providers],
       )
 
-      /** 借 Key 的分组判据：同名模型可能从多把 Key 来。 */
-      var benchRefCount = React.useMemo(
+      /**
+       * 引用：每条供给只按「它实际用的那一把 key」算一次，并按站点去重
+       * （benchmarkKey || modelKey || upstreamName —— 与 daemon 查基准价的口径一致）。
+       * 以前三个 key 各 +1，同一条供给会被算成三次，所以对不上网页版。
+       */
+      var benchUsage = React.useMemo(
         function () {
           var map = {}
           offers.forEach(function (o) {
-            if (o.delistedAt) return
-            ;[o.benchmarkKey, o.modelKey, o.upstreamName].forEach(function (k) {
-              if (!k) return
-              var key = String(k).toLowerCase()
-              map[key] = (map[key] || 0) + 1
-            })
+            var used = String(o.benchmarkKey || o.modelKey || o.upstreamName || '')
+            if (!used) return
+            var key = used.toLowerCase()
+            if (!map[key]) map[key] = {}
+            map[key][String(o.providerId)] = true
           })
           return map
         },
         [offers],
       )
+      var benchRefCount = React.useMemo(
+        function () {
+          var map = {}
+          Object.keys(benchUsage).forEach(function (key) { map[key] = Object.keys(benchUsage[key]).length })
+          return map
+        },
+        [benchUsage],
+      )
+      var providerNameOf = (function () {
+        var map = {}
+        providers.forEach(function (p) { map[p.id] = p.name })
+        return function (id) { return map[id] || id }
+      })()
+
+      /** 引用格：被几个站引着（站点名放 title），没人用就灰字「未引用」。 */
+      function benchUsageCell(key) {
+        var ids = benchUsage[String(key).toLowerCase()]
+        var count = ids ? Object.keys(ids).length : 0
+        if (!count) {
+          return h('span', { style: { color: 'var(--faint)' }, title: '没有任何供给引用这条基准价' }, '未引用')
+        }
+        var names = Object.keys(ids).map(providerNameOf).join('、')
+        return h('span', { title: names }, String(count))
+      }
 
       /** 币种格：只有「手填 + 没有任何站点引用」才需要人定，其余跟随站点声明。 */
       function benchCurrencyCell(key, entry) {
@@ -200,22 +278,26 @@
         var manual = String(entry.source || 'manual') === 'manual'
         if (!declared && refs === 0 && manual) {
           return h('select', {
-            value: typed, disabled: benchBusy, title: '这条基准价没有站点可继承币种，按你选的算（选错差一个汇率，约 6.7 倍）',
+            value: typed, disabled: benchBusy, title: '手填条目，没有站点可依，币种由你定',
             style: { width: '70px' }, onChange: benchCommit(key, 'currency', false),
           },
             h('option', { value: 'USD' }, 'USD'),
             h('option', { value: 'CNY' }, 'CNY'))
         }
         var keys = declared ? Object.keys(declared.set) : []
-        var conflict = keys.length > 1 || (keys.length === 1 && keys[0] !== typed)
+        var conflict = keys.length >= 1 && keys.indexOf(typed) < 0
+        var names = declared ? declared.names.join('、') : ''
         var title = conflict
-          ? '和站点卡片上的「报价币种」不一致（' + (declared ? declared.names.join('、') + '：' + keys.join(' / ') : typed) + '）。去站点卡片改「报价币种」，或点「校准为原价」按站点声明批量写回。'
-          : declared
-            ? '跟随站点卡片上的「报价币种」（' + declared.names.join('、') + '）'
-            : '没有供给引用它，币种沿用导入时写作 ' + typed + '，不影响任何价格'
-        return h('span', {
-          className: 'mono', style: conflict ? { color: 'var(--warn)', textDecoration: 'underline dotted' } : null, title: title,
-        }, typed)
+          ? '这条存的币种是 ' + typed + '，但引用它的站点（' + names + '）声明的是 ' + keys.join(' / ') + '。先点「校准为原价」按站点声明写回，别在这里手改。'
+          : keys.length === 1
+            ? '跟站点声明一致：' + names + ' 的报价币种就是它。要改去站点卡片改「报价币种」。'
+            : refs === 0
+              ? '没有供给引用它，币种沿用导入时的站点声明（' + typed + '），不影响任何价格'
+              : '引用它的站点（' + (names || '—') + '）还没声明报价币种，这里沿用导入时的 ' + typed + '；去站点卡片声明后会自动对齐'
+        var style = {}
+        if (refs === 0) style.color = 'var(--faint)'
+        if (conflict) { style.color = 'var(--warn)'; style.textDecoration = 'underline dotted' }
+        return h('span', { className: 'mono', style: style, title: title }, typed)
       }
 
       /** 按站点声明把基准价重算成站点原价，并让倍率行的币种对齐基准价。 */
@@ -306,6 +388,7 @@
           setMessage('先在上面选一个站点')
           return
         }
+        if (kind === 'plaza' && !window.confirm('用该站现在填的价格覆盖同名基准价？已有条目会被替换，包括别的站导入的。')) return
         setBenchBusy(true)
         var path = kind === 'seed' ? '/api/benchmarks/seed' : kind === 'import' ? '/api/benchmarks/import' : '/api/benchmarks/import-plaza'
         var payload = kind === 'seed' ? {} : { providerId: importProvider }
@@ -333,26 +416,82 @@
       }
 
       // ── 导入卡 ──────────────────────────────────────────────────
-      var providerOptions = providers.map(function (p) { return h('option', { key: p.id, value: p.id }, p.name) })
+      var providerOptions = providers.map(function (p) {
+        return h('option', { key: p.id, value: p.id }, p.name)
+      })
       var importCard = h('div', { className: 'card' },
         h('div', { className: 'inline-form', style: { borderTop: 'none', marginTop: 0, paddingTop: 0 } },
-          h('select', { value: importProvider, onChange: function (event) { setImportProvider(event.target.value) }, style: { maxWidth: '210px' } },
+          h('select', {
+            value: importProvider,
+            onChange: function (event) { setImportProvider(event.target.value) },
+            style: { maxWidth: '210px' },
+          },
             providerOptions.length ? providerOptions : h('option', { value: '' }, '还没有站点')),
-          h('button', { type: 'button', disabled: benchBusy || !importProvider, title: BENCH_IMPORT_HINT, onClick: function () { runBenchImport('import') } }, '从站点导入官方价'),
-          h('button', { type: 'button', disabled: benchBusy || !importProvider, title: '把这个站已经填好的实际价整体设为基准，适合你确信它没虚标的情况', onClick: function () { runBenchImport('plaza') } }, '以此站已填价为准'),
-          h('span', { style: { color: 'var(--faint)', fontSize: '12px', margin: '0 2px' } }, '或'),
-          h('button', { type: 'button', disabled: benchBusy, title: '用工具内置的一份官方价（截至 ' + (reference.asOf || '—') + '），价格常变，务必核对', onClick: function () { runBenchImport('seed') } }, '载入内置参考价'),
-          h('span', { style: { color: 'var(--faint)', fontSize: '12px', margin: '0 2px' } }, '或'),
-          h('button', { type: 'button', className: 'ghost', disabled: benchBusy, title: '两条路都可能把「折后价」存成基准价，倍率再乘一次就少算 10 倍以上；这个按钮按站点卡片声明的报价币种重算成站点原价', onClick: runBenchRebuild }, '校准为原价')),
+          h('select', {
+            value: importMode,
+            title: '官方价＝读该站的可用渠道/模型广场；已填价＝抄这个站现在填的价格',
+            style: { maxWidth: '186px' },
+            onChange: function (event) { setImportMode(event.target.value === 'offers' ? 'offers' : 'official') },
+          },
+            h('option', { value: 'official' }, '官方价（只补空缺）'),
+            h('option', { value: 'offers' }, '该站已填价（覆盖）')),
+          h('button', {
+            type: 'button',
+            disabled: benchBusy || providers.length === 0,
+            title: importMode === 'offers'
+              ? '用这个站现在填的价格整体覆盖同名基准价（会先让你确认）'
+              : BENCH_IMPORT_HINT,
+            onClick: runBenchImportNow,
+          }, '导入'),
+          h('span', { style: { flex: 1 } }),
+          h('button', {
+            type: 'button', className: 'ghost tiny', disabled: benchBusy,
+            title: '把「广场/渠道/从站导入」这三种来源的条目按站点原价重算：历史数据里存的是乘过倍率之后的折后价，会让倍率供给被打两次折',
+            onClick: runBenchRebuild,
+          }, '校准为原价'),
+          h('button', {
+            type: 'button', className: 'ghost tiny', disabled: benchBusy,
+            title: '没有任何站点能读到价目表时的兜底：工具内置的一份官方价',
+            onClick: function () { runBenchImport('seed') },
+          }, '内置参考价兜底'),
+          h('button', {
+            type: 'button', className: 'ghost tiny', disabled: benchBusy,
+            title: '某个模型没有任何站点提供价目表时，手动补一条参照价',
+            onClick: function () { setBenchAddOpen(!benchAddOpen) },
+          }, (benchAddOpen ? '−' : '＋') + ' 新增基准价')),
+        benchAddOpen
+          ? h('div', { className: 'inline-form', style: { marginTop: '8px' } },
+              h('input', {
+                type: 'text', placeholder: '模型名（如 deepseek-v4-pro）', style: { maxWidth: '260px' },
+                value: addKey, onChange: function (event) { setAddKey(event.target.value) },
+              }),
+              h('input', {
+                type: 'number', step: '0.001', placeholder: '输入价', style: { width: '110px' },
+                value: addIn, onChange: function (event) { setAddIn(event.target.value) },
+              }),
+              h('input', {
+                type: 'number', step: '0.001', placeholder: '输出价', style: { width: '110px' },
+                value: addOut, onChange: function (event) { setAddOut(event.target.value) },
+              }),
+              h('select', {
+                value: addCurrency, title: '这条基准价的数字用什么币种写，必选',
+                onChange: function (event) { setAddCurrency(event.target.value) },
+              },
+                h('option', { value: '' }, '选币种'),
+                h('option', { value: 'CNY' }, 'CNY ¥'),
+                h('option', { value: 'USD' }, 'USD $')),
+              h('button', { type: 'button', className: 'ghost tiny', disabled: benchBusy, onClick: saveNewBenchmark }, '保存'),
+              h('span', { className: 'hint', style: { margin: 0 } }, '币种必选：没有站点可继承时按你选的算，选错差一个汇率（约 6.7 倍）'))
+          : null,
         h('p', { className: 'hint', style: { margin: '10px 0 0' } },
-          h('b', null, '从站点导入官方价'),
-          '：优先用「令牌」读该站的「可用渠道」（数据最全，不要求开广场），读不到再回落「模型广场」。只补空缺、不覆盖你已有的条目。',
+          h('b', null, '导入'),
+          '：「官方价」只补空缺、不动你已有的条目；「已填价」用这个站现在填的价格整体覆盖同名条目。',
           h('br'),
-          h('b', null, '以此站已填价为准'),
-          '：把这个站已经填好的实际价整体设为基准，适合你确信它没虚标的情况。',
+          h('b', null, '校准为原价'),
+          '：只改「广场 / 渠道 / 从站导入」这三种来源，手填与参考价不动。',
           h('br'),
-          h('b', null, '载入内置参考价'),
-          '：用工具内置的一份官方价（截至 ' + (reference.asOf || '—') + '），价格常变，务必核对。'))
+          h('b', null, '内置参考价兜底'),
+          '：工具内置的官方价（截至 ' + (reference.asOf || '—') + '），价格常变，务必核对。'))
 
       // ── 工具条 ──────────────────────────────────────────────────
       var rate = benchmarkRate(state)
@@ -374,15 +513,6 @@
         h('span', { className: 'hint', style: { margin: 0 } },
           layering ? matching.length + ' 条与本地供给相关 · 共 ' + entries.length + ' 条' : '共 ' + entries.length + ' 条'),
         h('span', { style: { flex: 1 } }),
-        h('label', { className: 'field-inline', title: '只影响价格显示，不影响比较口径（比较一律按美元）' },
-          h('span', null, '显示币种'),
-          h('select', {
-            value: settings.displayCurrency === 'CNY' ? 'CNY' : 'USD',
-            style: { width: '78px' },
-            onChange: function (event) { patchSettings({ displayCurrency: event.target.value }, '显示币种已切换') },
-          },
-            h('option', { value: 'USD' }, 'USD $'),
-            h('option', { value: 'CNY' }, 'CNY ¥'))),
         h('label', { className: 'field-inline', title: '只影响人民币标价/展示的折算' },
           h('span', null, '汇率 USD→CNY'),
           h('input', {
@@ -471,7 +601,10 @@
               defaultValue: entry.out === null || entry.out === undefined ? '' : String(entry.out),
               disabled: benchBusy, title: '空闲时段之外的输出单价，失焦保存',
               onBlur: benchCommit(key, 'out', true),
-            })),
+            }),
+            entry.out === null || entry.out === undefined
+              ? h('div', { className: 'sub', style: { color: 'var(--warn)' }, title: '缺输出价，综合成本会偏低' }, '缺输出价')
+              : null),
           h('td', { className: 'num', style: { whiteSpace: 'nowrap' } },
             h('input', {
               type: 'number', step: '0.001', placeholder: '入',
@@ -488,24 +621,25 @@
               onBlur: benchCommit(key, 'offPeakOut', true),
             })),
           h('td', null, benchCurrencyCell(key, entry)),
+          h('td', { className: 'num' }, benchUsageCell(key)),
           h('td', { className: 'num' },
-            h('button', { type: 'button', className: 'ghost danger', disabled: benchBusy, title: '删除这条基准价', onClick: function () { benchDelete(key) } }, '删除')))
+            h('button', { type: 'button', className: 'ghost tiny', disabled: benchBusy, title: '删除这条基准价', onClick: function () { benchDelete(key) } }, '×')))
       })
 
       if (!bodyRows.length) {
         bodyRows = [h('tr', null,
-          h('td', { colSpan: 6, style: { color: 'var(--faint)', textAlign: 'center', padding: '24px' } }, '还没有基准价'))]
+          h('td', { colSpan: 7, style: { color: 'var(--faint)', textAlign: 'center', padding: '24px' } }, '还没有基准价'))]
       }
 
       var footerRow = null
       if (layering && restCount > 0) {
         footerRow = h('tr', null,
-          h('td', { colSpan: 6, style: { textAlign: 'center', padding: '10px', borderTop: '1px dashed var(--border)' } },
+          h('td', { colSpan: 7, style: { textAlign: 'center', padding: '10px', borderTop: '1px dashed var(--border)' } },
             h('button', { type: 'button', className: 'ghost tiny', onClick: function () { setShowAll(true) } },
               '显示其余 ' + restCount + ' 条（未匹配本地供给）')))
       } else if (showAll && !filterText && relevantCount < entries.length) {
         footerRow = h('tr', null,
-          h('td', { colSpan: 6, style: { textAlign: 'center', padding: '10px', borderTop: '1px dashed var(--border)' } },
+          h('td', { colSpan: 7, style: { textAlign: 'center', padding: '10px', borderTop: '1px dashed var(--border)' } },
             h('button', { type: 'button', className: 'ghost tiny', onClick: function () { setShowAll(false) } },
               '收起，只看与本地供给相关的 ' + relevantCount + ' 条')))
       }
@@ -519,11 +653,12 @@
               h('th', { className: 'num' }, '输出价'),
               h('th', { className: 'num' }, '空闲价（入 / 出）'),
               h('th', null, '币种'),
+              h('th', { className: 'num' }, '引用'),
               h('th'))),
           h('tbody', null, bodyRows, footerRow)))
 
       return h('section', { className: 'view wide' },
-        h('p', { className: 'hint' }, '基准价是「倍率」的换算参照：倍率行的价格 = 基准价 × 分组倍率。币种跟站点卡片上的「报价币种」走——导入前先把它设好，没设就不让导入；发现有站点的币种标错了，点「校准为原价」按站点声明重算。'),
+        h('p', { className: 'hint' }, '基准价是「倍率」的换算参照：倍率供给的价格 = 基准价 × 倍率。币种跟站点卡片上的「报价币种」走——导入前先把它设好，没设就不让导入。'),
         importCard,
         toolbar,
         message ? h('p', { className: 'hint' }, message) : null,

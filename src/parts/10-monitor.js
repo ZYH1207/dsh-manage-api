@@ -2174,10 +2174,12 @@ function monitorSiteCard(view, ctx) {
     ? '还没有余额数据：需要站点后台令牌'
     : '原始币种 ' + String(p.currency || 'USD') + ' ' + Number(p.quotaRemaining).toFixed(3) + '，按汇率折算成人民币'
 
+  // 状态徽章：口径照网页版 balanceBadge——阈值 >0 且余额 ≤0 是红色「低于阈值」（真没钱了），
+  // ≤阈值 才是黄色；阈值关掉（0）时一律「正常」。旧版只有 warn 一档，没钱和有余额都显示黄色。
   var statusNode
-  if (limit === null) statusNode = h('span', { className: 'hint', style: { margin: 0 } }, '未设阈值')
-  else if (view.cny === null) statusNode = h('span', { className: 'badge' }, '无余额数据')
-  else if (view.cny < limit) statusNode = h('span', { className: 'badge warn' }, '低于阈值')
+  if (view.cny === null) statusNode = h('span', { className: 'badge' }, '无数据')
+  else if (limit !== null && limit > 0 && view.cny <= 0) statusNode = h('span', { className: 'badge danger' }, '低于阈值')
+  else if (limit !== null && limit > 0 && view.cny <= limit) statusNode = h('span', { className: 'badge warn' }, '低于阈值')
   else statusNode = h('span', { className: 'badge ok' }, '正常')
 
   var tokenNode = tokenBroken
@@ -2219,11 +2221,17 @@ function monitorSiteCard(view, ctx) {
         monitorLoginDot(p),
         h('b', { title: name }, name),
         openUrl ? h('a', {
-          className: 'icon-btn prov-open', href: openUrl, target: '_blank', rel: 'noopener noreferrer', title: '打开站点',
+          className: 'icon-btn prov-open', href: openUrl, target: '_blank', rel: 'noopener noreferrer', title: '打开站点后台',
           onClick: function (e) { e.stopPropagation() },
         }, Icon('external', { size: 13 })) : null,
-        kindLabel ? h('span', { className: 'badge ' + (p.kind === 'vendor' ? 'kindchip-vendor' : 'kindchip-relay') }, kindLabel) : null,
-        freeCount > 0 ? h('span', { className: 'badge prov-free', title: '免费模型' }, Icon('gift', { size: 11 }), '免费 ' + freeCount) : null,
+        kindLabel ? h('span', {
+          className: 'badge ' + (p.kind === 'vendor' ? 'kindchip-vendor' : 'kindchip-relay'),
+          title: p.kindSource === 'manual' ? '系别由用户手动设置' : '系别由添加站点/登录时自动探测得出',
+        }, kindLabel) : null,
+        freeCount > 0 ? h('span', {
+          className: 'badge prov-free',
+          title: '免费模型：' + (p.freeModels || []).join('、'),
+        }, Icon('gift', { size: 11 }), '免费 ' + freeCount) : null,
         p.paused ? h('span', { className: 'badge warn' }, '已暂停') : null),
       h('div', { className: 'prov-head-right' },
         h('span', { className: 'hint', title: p.quotaUpdatedAt || '还没同步过' }, monitorAgo(p.quotaUpdatedAt) || '还没同步过'),
@@ -2276,9 +2284,13 @@ function monitorSiteCard(view, ctx) {
       h('div', null, h('div', { className: 'k' }, '已定价'), h('b', null, view.priced, h('span', { className: 'of' }, '/ ' + view.total))),
       h('div', null, h('div', { className: 'k' }, 'Key'), h('b', null, view.credentials.length, h('span', { className: 'of' }, '把')))),
     h('div', { className: 'prov-tiles prov-tiles--3' },
-      h('div', null, h('div', { className: 'k' }, '阈值 · 状态'), h('b', null, statusNode)),
+      h('div', null, h('div', { className: 'k' }, '阈值 · 状态'),
+        h('b', null,
+          limit !== null && limit > 0 ? h('span', { className: 'hint', style: { margin: '0 4px 0 0' } }, '¥' + monitorMoney(limit) + ' · ') : null,
+          statusNode)),
       h('div', null, h('div', { className: 'k' }, '充值汇率'), h('input', {
-        className: 'unit-price', type: 'number', step: '0.01', min: '0',
+        className: 'unit-price', type: 'number', step: '0.0001', min: '0',
+        placeholder: p.currency === 'CNY' ? '1' : String(ctx.fx || ''),
         defaultValue: monitorNum(p.unitPrice) === null ? '' : String(p.unitPrice),
         title: '1 个站点货币单位值多少人民币，回车或失焦保存',
         onKeyDown: function (e) { if (e.key === 'Enter') e.target.blur() },
@@ -2303,32 +2315,29 @@ function monitorSiteCard(view, ctx) {
           type: 'button', className: 'ghost tiny',
           title: p.adminTokenTail ? '令牌尾号 …' + p.adminTokenTail : '未填站点令牌',
           onClick: function () { ctx.openModal(id, 'token') },
-        }, hasToken ? '更换' : '填写'))),
+        }, hasToken ? '更换' : '填写')),
+      // 登录态续期说明：网页版放在三格 tiles 里（.prov-renew），这里同样紧跟三格之后。
+      h('div', { className: 'prov-renew', style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', marginTop: '4px' } },
+        monitorRenewal(p, ctx))),
     keyGroups.length ? h('div', { className: 'prov-groups' },
-      h('div', { className: 'k' }, '分组', h('span', { className: 'sub' }, '按 Key · ' + keyGroups.length + ' 个')),
+      h('span', { className: 'k' }, keyGroups.length + ' 个分组'),
       h('div', { className: 'prov-group-chips' },
         (expanded ? keyGroups : keyGroups.slice(0, 6)).map(function (g) {
-          // 与网页版一致：胶囊底色按模型系列（vchip-*），组名在前，后面跟倍率或「混合」。
-          // 整档 0 价写 ×0（用户明确要求：不要写「免费/未落价」，0 也是倍率）；
-          // 三层都拿不到才写「未落价」，并用 title 说明是站点评测还没给这把 Key 配倍率。
-          var note = ''
-          var tone = monitorRatioTone(g.ratio)
-          var noteTitle = ''
-          if (g.mixed) note = '混合'
-          else if (monitorNum(g.ratio) !== null && g.ratio === 0) note = '×0'
-          else if (monitorNum(g.ratio) !== null) note = '×' + Number(g.ratio).toFixed(2)
-          else note = '未落价'
-          if (g.source === 'key') noteTitle = '这是站点给这把 Key 配的倍率，还没落到价格上'
-          else if (g.source === 'site') noteTitle = '这是站点公布的分组倍率，还没落到价格上'
-          else if (g.source === 'rows' && g.mixed) noteTitle = '这个分组下的供给倍率不一致（多半是换分组前的旧行），点站点页工具栏「整理分组」可对齐'
-          else if (!g.source) noteTitle = '站点评测还没给这把 Key 配上倍率；可以在「应用分组」里选一下'
+          // 与网页版一致：名字单独一层 .chip-name（CSS 只截断这一层，倍率标签永远可见），
+          // 底色按「本站这个分组下全部供给」聚合（groupChipOf 同款），标签用 g.tag。
+          var chipOffers = (ctx.offers || []).filter(function (o) {
+            return o && String(o.group || '') === String(g.name || '') &&
+              (o.providerId === p.id || (!o.providerId && (view.groups || []).some(function (r) { return r.label === g.name })))
+          })
+          var chipClass = monitorGroupChipClass(chipOffers)
+          var tag = g.tag || null
           return h('span', {
             key: 'grp' + g.key,
-            className: 'group-chip' + (g.chipClass ? ' ' + g.chipClass : ''),
-            title: g.label + (noteTitle ? ' · ' + noteTitle : ''),
+            className: 'group-chip' + (chipClass ? ' ' + chipClass : ''),
+            title: g.label + (tag && tag.title ? ' · ' + tag.title : ''),
           },
-            g.name || '未分组',
-            note ? h('span', { className: 'chip-note' + (tone && !g.mixed && g.ratio !== 0 ? ' ratio-tone ' + tone : '') }, ' ' + note) : null)
+            h('span', { className: 'chip-name' }, g.name || '未分组'),
+            tag ? h('span', { className: tag.cls + (tag.tone ? ' ratio-tone ' + tag.tone : '') }, tag.text) : null)
         }),
         moreGroups > 0 ? h('button', {
           type: 'button', className: 'group-chip group-more', onClick: function () { ctx.toggleGroups(id) },
@@ -2355,6 +2364,48 @@ function monitorSiteCard(view, ctx) {
         key: 'export', type: 'button', disabled: true,
         title: '宿主白名单没开放导出接口，先备份 daemon 的 data 目录',
       }, monitorDownloadIcon(14), '导出配置')))
+}
+
+/** 站点卡上的登录态续期说明（1:1 照网页版 renewalLine）：
+ *  令牌从哪来、什么时候过期、能不能自动续，以及「立即续期」。
+ *  网页版把它放在三格 tiles 之后（.prov-renew），插件同样。 */
+function monitorRenewal(p, ctx) {
+  if (!p.hasAdminToken) {
+    return [h('span', { className: 'hint', style: { margin: 0 } }, '还没有站点令牌：余额、公告、分组识别暂时用不了')]
+  }
+  var mode = p.renewable === 'refresh'
+    ? '自动续期：刷新令牌（不打扰你）'
+    : p.renewable === 'login'
+      ? '自动续期：账号密码'
+      : '不会自动续期（手动令牌）'
+  var expires = ''
+  if (p.adminTokenExpiresAt) {
+    var ms = Date.parse(p.adminTokenExpiresAt) - Date.now()
+    if (isFinite(ms)) {
+      var days = Math.floor(ms / 86400000)
+      var hours = Math.max(0, Math.floor(ms / 3600000))
+      expires = ms <= 0 ? '令牌已过期' : days >= 1 ? '令牌 ' + days + ' 天后过期' : '令牌 ' + hours + ' 小时后过期'
+    }
+  }
+  var nodes = [
+    h('span', { className: 'hint', style: { margin: 0 } },
+      mode,
+      expires ? ' · ' + expires : null,
+      p.tokenRenewError
+        ? h('span', { style: { color: 'var(--warn)' } }, ' · ' + String(p.tokenRenewError).slice(0, 80))
+        : null),
+  ]
+  if (p.renewable) {
+    nodes.push(h('button', {
+      type: 'button', className: 'ghost tiny', title: '立刻刷新一次令牌',
+      onClick: function () {
+        ctx.run('renew:' + p.id, '令牌已续期', function () {
+          return writeOp('POST', '/api/providers/' + encodeURIComponent(p.id) + '/renew', {})
+        })
+      },
+    }, '立即续期'))
+  }
+  return nodes
 }
 
 /**
@@ -2388,6 +2439,51 @@ function MonitorLoginForm(props) {
     return err && typeof err === 'object' && err.message ? err.message : String(err || '未知错误')
   }
 
+  var sessionPair = React.useState('')
+  var sessionText = sessionPair[0]
+  var setSessionText = sessionPair[1]
+
+  /** 导入登录响应：POST /api/providers/:id/session-import，成功后同样跑一次完整同步。 */
+  function submitSession() {
+    if (busy) return
+    var text = String(sessionText || '').trim()
+    if (!text) {
+      setErr('先把登录响应贴进来')
+      return
+    }
+    setBusy(true)
+    setErr('')
+    writeOp('POST', '/api/providers/' + encodeURIComponent(providerId) + '/session-import', { session: text })
+      .then(function (res) {
+        setBusy(false)
+        if (!(res && res.ok)) {
+          setErr('导入失败：' + errText(res && res.error))
+          return
+        }
+        var info = (res.summary && res.summary.sessionImport) || {}
+        ctx.notify(info.renewable
+          ? '登录响应已导入，刷新令牌已保存：以后会自动续期'
+          : '登录响应已导入，但没有 refresh_token：这枚令牌不会自动续期，过期后要再导入一次')
+        setSessionText('')
+        ctx.closeModal()
+        syncAfterAuth(providerId, ctx)
+      }, function (error) {
+        setBusy(false)
+        setErr('导入失败：' + errText(error))
+      })
+  }
+
+  /** 登录 / 导入成功后跑一次完整同步：令牌列表、分组倍率、余额一次拉回（与网页版 runFullSync 同）。 */
+  function syncAfterAuth(pid, cx) {
+    if (typeof cx.run !== 'function') {
+      if (typeof cx.reload === 'function') cx.reload()
+      return
+    }
+    cx.run('fullsync:' + pid, '令牌已就绪，正在完整同步「' + (props.name || pid) + '」', function () {
+      return writeOp('POST', '/api/providers/' + encodeURIComponent(pid) + '/full-sync', {})
+    })
+  }
+
   function submit() {
     if (busy) return
     if (!user.trim() || !pass) {
@@ -2412,7 +2508,7 @@ function MonitorLoginForm(props) {
         ctx.notify('登录成功 · 识别为 ' + label + '，令牌已自动获取并开始续期')
         setPass('')
         ctx.closeModal()
-        if (typeof ctx.reload === 'function') ctx.reload()
+        syncAfterAuth(providerId, ctx)
       } else {
         setErr('登录失败：' + errText(res && res.error))
       }
@@ -2454,7 +2550,7 @@ function MonitorLoginForm(props) {
         ctx.notify('登录成功 · 识别为 ' + label + '，令牌已自动获取并开始续期')
         setPass('')
         ctx.closeModal()
-        if (typeof ctx.reload === 'function') ctx.reload()
+        syncAfterAuth(providerId, ctx)
       } else {
         setErr('登录失败：' + errText(res && res.error))
       }
@@ -2496,7 +2592,27 @@ function MonitorLoginForm(props) {
       : null,
     err ? h('p', { className: 'hint', style: { color: 'var(--danger)' } }, err) : null,
     h('p', { className: 'hint', style: { margin: '8px 0 0' } },
-      '用站点后台的登录凭据（不是 API Key）。登录成功后令牌自动获取并续期；系别识别不出时会先征求你的同意再试探。'))
+      '用站点后台的账号密码登录，工具会自动获取并续期令牌（Sub2API / OneAPI / NewAPI 自动识别）。凭据加密存在本机，不上传。'),
+    // 人机验证站的备用入口：验证码在浏览器里自己过，这里只接管令牌与后续续期。
+    // 与网页版 #form-session-import 同一套口径（本工具不做验证码绕过）。
+    h('div', {
+      className: 'grid',
+      style: { marginTop: '14px', paddingTop: '14px', borderTop: '1px dashed var(--border)' },
+    },
+      h('p', { className: 'hint', style: { margin: '0 0 8px' } },
+        '站点开了人机验证（验证码 / Turnstile / 2FA）账号密码连不上？这一步在浏览器里自己过：正常登录站点后台 → F12 → Network → 找登录请求 → 把响应 JSON 整体贴进来。有 refresh_token 就能一直自动续期；本工具不做验证码绕过。'),
+      h('label', null, '登录响应（JSON，或直接贴 access token）',
+        h('textarea', {
+          rows: 4,
+          style: { fontFamily: 'ui-monospace,monospace', fontSize: '12px' },
+          placeholder: '{"data":{"access_token":"...","refresh_token":"...","expires_in":7200}}',
+          value: sessionText,
+          disabled: busy,
+          onChange: function (event) { setSessionText(event.target.value) },
+        })),
+      h('div', { style: { display: 'flex', justifyContent: 'flex-end', gap: '8px', marginTop: '4px' } },
+        h('button', { type: 'button', className: 'ghost', disabled: busy, onClick: function () { ctx.closeModal() } }, '取消'),
+        h('button', { type: 'button', className: 'primary', disabled: busy, onClick: submitSession }, busy ? '导入中…' : '导入登录响应'))))
 }
 
 // ── 主视图 ────────────────────────────────────────────────────
@@ -2870,7 +2986,7 @@ function MonitorView(props) {
   }, [ask])
 
   var ctx = {
-    busy: busy, modal: modal, drag: drag, groupOpen: groupOpen, limit: limit,
+    busy: busy, modal: modal, drag: drag, groupOpen: groupOpen, limit: limit, fx: rateCny(),
     run: run, notify: notify, toggleGroups: toggleGroups,
     openModal: openModal, closeModal: closeModal,
     startDrag: startDrag, endDrag: endDrag, hoverDrag: hoverDrag, dropOn: dropOn,

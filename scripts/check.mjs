@@ -2167,6 +2167,51 @@ try {
   fail('确认条', String(err && err.message ? err.message : err))
 }
 
+// ── 四页与网页版对齐（2026-11-26）────────────────────────────────────
+try {
+  const monSrc5 = await readFile(join(root, 'src/parts/10-monitor.js'), 'utf8')
+  const pricingSrc5 = await readFile(join(root, 'src/parts/50-pricing.js'), 'utf8')
+  const benchSrc5 = await readFile(join(root, 'src/parts/40-benchmark.js'), 'utf8')
+  const probeSrc5 = await readFile(join(root, 'src/parts/70-probes.js'), 'utf8')
+
+  const sessionOk =
+    /session-import/.test(monSrc5) &&
+    /导入登录响应/.test(monSrc5) &&
+    /syncAfterAuth/.test(monSrc5) &&
+    /立即续期/.test(monSrc5) &&
+    /chip-name/.test(monSrc5)
+  if (sessionOk) ok('站点页：登录响应导入、令牌续期、分组名单独截断都在')
+  else fail('站点页对齐', '缺 session-import / 导入登录响应 / 立即续期 / chip-name')
+
+  const pricingOk =
+    /pricingCacheHitTitle/.test(pricingSrc5) &&
+    !/· 按次行 \/次/.test(pricingSrc5) &&
+    !/type: 'number',\s*\n\s*step: '0.001',\s*\n\s*placeholder: '—',\s*\n\s*defaultValue: pricingNumberValue\(row\.inPrice\)/.test(pricingSrc5) &&
+    /row.currency === 'CNY' \? 'CNY' : 'USD',\s*\n\s*\s*\}\s*,?\s*\n?/.test(pricingSrc5) === false
+  if (pricingOk) ok('比价页：缓存命中率带明细、综合成本副行去掉「按次行 /次」、已定价行不再可编辑')
+  else fail('比价页对齐', '仍留着 /次 副行或可编辑输入框')
+
+  const benchOk =
+    /benchUsageCell/.test(benchSrc5) &&
+    /colSpan: 7/.test(benchSrc5) &&
+    /缺输出价/.test(benchSrc5) &&
+    /新增基准价/.test(benchSrc5) &&
+    /该站已填价（覆盖）/.test(benchSrc5) &&
+    !/label', null, '显示币种'/.test(benchSrc5)
+  if (benchOk) ok('基准价页：有「引用」列、缺输出价提示、模式导入与新增入口，去掉重复的显示币种开关')
+  else fail('基准价页对齐', '缺引用列/缺输出价/新增入口/显示币种未删')
+
+  const probeOk =
+    /probesIntegrityFormula/.test(probeSrc5) &&
+    /计费异常：扣掉缓存命中后/.test(probeSrc5) &&
+    /缓存数据可疑/.test(probeSrc5) &&
+    !/×0\.5 \+ 未截断/.test(probeSrc5)
+  if (probeOk) ok('探针页：完整性按有证据项归一、计费与缓存判据与网页一致')
+  else fail('探针页对齐', '完整性仍写死权重或缺计费/缓存判据')
+} catch (err) {
+  fail('四页对齐', String(err && err.message ? err.message : err))
+}
+
 // ── 结果 ────────────────────────────────────────────────────────────console.log('')
 if (failures.length) {
   console.error(`✗ ${failures.length} 项失败：`)
