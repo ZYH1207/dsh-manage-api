@@ -35,8 +35,8 @@ function probesBlockedLabel(blocked) {
   return ((blocked && labels[blocked.kind]) || '暂时不可用') + ' · 冷却中'
 }
 
-function probesChip(freeMap, providerId, group) {
-  if (typeof pricingGroupChipClass === 'function') return pricingGroupChipClass(freeMap, providerId, group)
+function probesChip(offers, providerId, group) {
+  if (typeof pricingGroupChipClass === 'function') return pricingGroupChipClass(offers, providerId, group)
   return ''
 }
 
@@ -81,6 +81,96 @@ function probesIntegrityFormula(score) {
 }
 
 /** 展开行：把「质量怎么算的」和「为什么判它可疑」摊开给人看。 */
+/** 中位（跳过非有限值）：体验分的尺子要和 daemon 的 experienceBaselines 同口径 */
+function probesMedian(values) {
+  var list = (values || []).filter(function (v) { return Number.isFinite(v) && v > 0 }).sort(function (a, b) { return a - b })
+  if (list.length === 0) return null
+  var mid = Math.floor(list.length / 2)
+  return list.length % 2 === 1 ? list[mid] : (list[mid - 1] + list[mid]) / 2
+}
+
+/**
+ * 探针页的体验分：daemon 的体验分只在「智能决策」的候选行里算（尺子是同一模型
+ * 全部在售供给的中位，单个站拿不到别人），探针页只有 scores，所以这里按模型本地
+ * 重算同一口径——用 score.ttftMs / score.tps（探针档）与 score.trafficTtftMs /
+ * score.trafficTps（真实档）。两档各用各的尺子，探针档封顶 1.00，与 core/experience.js 一致。
+ */
+function probesExperience(score, siblings) {
+  if (!score) return null
+  var realTtft = Number(score.trafficTtftMs)
+  var realTps = Number(score.trafficTps)
+  var hasReal = (Number.isFinite(realTtft) && realTtft > 0) || (Number.isFinite(realTps) && realTps > 0)
+  var tier = hasReal ? 'real' : 'probe'
+  var ttft = hasReal ? realTtft : Number(score.ttftMs)
+  var tps = hasReal ? realTps : Number(score.tps)
+  var list = (siblings || []).filter(Boolean)
+  var realTtfts = []
+  var realSpeeds = []
+  var probeTtfts = []
+  var probeSpeeds = []
+  for (var i = 0; i < list.length; i++) {
+    var row = list[i]
+    var rTtft = Number(row.trafficTtftMs)
+    var rTps = Number(row.trafficTps)
+    var anyReal = (Number.isFinite(rTtft) && rTtft > 0) || (Number.isFinite(rTps) && rTps > 0)
+    if (anyReal) {
+      if (Number.isFinite(rTtft) && rTtft > 0) realTtfts.push(rTtft)
+      if (Number.isFinite(rTps) && rTps > 0) realSpeeds.push(rTps)
+      continue
+    }
+    var pTtft = Number(row.ttftMs)
+    var pTps = Number(row.tps)
+    if (Number.isFinite(pTtft) && pTtft > 0) probeTtfts.push(pTtft)
+    if (Number.isFinite(pTps) && pTps > 0) probeSpeeds.push(pTps)
+  }
+  var baseTtft = hasReal ? probesMedian(realTtfts) : probesMedian(probeTtfts)
+  var baseTps = hasReal ? probesMedian(realSpeeds) : probesMedian(probeSpeeds)
+  var PRIOR = 1
+  var ttftScore = Number.isFinite(ttft) && ttft > 0 && baseTtft ? baseTtft / ttft : PRIOR
+  var tpsScore = Number.isFinite(tps) && tps > 0 && baseTps ? tps / baseTps : PRIOR
+  var raw = Math.pow(ttftScore, 0.6) * Math.pow(tpsScore, 0.4)
+  var capped = tier === 'probe' && raw > PRIOR
+  var value = capped ? PRIOR : raw
+  var measured = (Number.isFinite(ttft) && ttft > 0) || (Number.isFinite(tps) && tps > 0)
+  return {
+    score: value,
+    ttftScore: ttftScore,
+    tpsScore: tpsScore,
+    tier: tier,
+    capped: capped,
+    source: measured ? tier : 'none',
+    ttft: Number.isFinite(ttft) && ttft > 0 ? ttft : null,
+    tps: Number.isFinite(tps) && tps > 0 ? tps : null,
+    baseTtft: baseTtft,
+    baseTps: baseTps,
+  }
+}
+
+/** 体验分那一行：1.00 = 同模型中位水平（不是及格线，也不封顶/探针档封顶） */
+function probesExperienceLine(exp) {
+  if (!exp) return null
+  if (exp.source === 'none') {
+    return h('div', { className: 'detail-line' },
+      '体验分 ',
+      h('b', null, '1.00'),
+      h('span', { className: 'dim' }, ' = 没测到首字与速度，按中位水平计（不奖不罚）'))
+  }
+  var scale = exp.tier === 'real'
+    ? '这一档按真实流量的长前缀折算'
+    : '这一档只有探针（1k 级短请求），只能证明「不慢」，最高 1.00'
+  var parts = []
+  if (exp.baseTtft) parts.push('同模型首字中位 ' + Math.round(exp.baseTtft) + 'ms')
+  if (exp.baseTps) parts.push('同模型速度中位 ' + exp.baseTps.toFixed(1) + ' tok/s')
+  return h('div', { className: 'detail-line' },
+    '体验分 ',
+    h('b', null, exp.score.toFixed(2)),
+    h('span', { className: 'dim' },
+      ' = 首字分 ' + exp.ttftScore.toFixed(2) + ' × 速度分 ' + exp.tpsScore.toFixed(2) +
+      (parts.length ? '（' + parts.join(' · ') + '）' : '') + '；' + scale +
+      (exp.capped ? '，已压回 1.00' : '')),
+  )
+}
+
 function probesDetail(score) {
   if (!score || !score.samples) {
     return h('div', { className: 'detail-grid' }, h('div', { className: 'detail-line dim' }, '还没探测过，点右侧「探测」跑一次。'))
@@ -157,6 +247,7 @@ function probesDetail(score) {
         h('b', null, probesFixed(score.quality)),
         h('span', { className: 'dim' }, '= 可用率 × 完整性，低于 0.8 就不参与路由'),
       ),
+      probesExperienceLine(score.experience),
       h(
         'div',
         { className: 'detail-line dim' },
@@ -201,6 +292,11 @@ function probesOfferRows(provider, offers, ctx) {
   var rows = []
   offers.forEach(function (offer) {
     var score = ctx.scores[offer.id]
+    // 体验分的尺子 = 同一模型下全部在售供给（与决策页 experienceScores 同口径）
+    if (score) {
+      var modelKey = offer.modelKey || offer.upstreamName
+      score.experience = probesExperience(score, ctx.experienceSiblings ? ctx.experienceSiblings[modelKey] : null)
+    }
     var status = probesStatus(score && score.status)
     // 详情行始终渲染：没样本时 probesDetail 会提示「还没探测过」，
     // 以前 hasDetail=false 连行都不给点，那句提示永远看不到。
@@ -233,7 +329,7 @@ function probesOfferRows(provider, offers, ctx) {
           { className: 'mono' },
           offer.upstreamName,
           offer.group
-            ? h('span', { className: 'badge ' + probesChip(ctx.freeMap, offer.providerId, offer.group) }, offer.group)
+            ? h('span', { className: 'badge ' + probesChip(ctx.offers, offer.providerId, offer.group) }, offer.group)
             : null,
           hasDetail ? h('span', { style: { color: 'var(--faint)', fontSize: '10px' } }, ' ▾') : null,
         ),
@@ -332,6 +428,25 @@ function ProbesView(props) {
       return typeof pricingGroupFreeMap === 'function' ? pricingGroupFreeMap(offers) : {}
     },
     [offers],
+  )
+
+  // 体验分要横向比，尺子是「同一模型下全部在售供给」：先在视图层按模型分桶，
+  // 探针页自己算分时直接用这一桶（daemon 只在决策候选里算，探针页拿不到）。
+  var experienceSiblings = React.useMemo(
+    function () {
+      var byModel = {}
+      offers.forEach(function (offer) {
+        if (offer.delistedAt) return
+        var modelKey = offer.modelKey || offer.upstreamName
+        if (!modelKey) return
+        var score = scores[offer.id]
+        if (!score) return
+        if (!byModel[modelKey]) byModel[modelKey] = []
+        byModel[modelKey].push(score)
+      })
+      return byModel
+    },
+    [offers, scores],
   )
 
   var toggle = React.useCallback(function (key) {
@@ -471,12 +586,14 @@ function ProbesView(props) {
         expanded: expanded,
         busyOffer: busyOffer,
         probingAll: probingAll,
+        experienceSiblings: experienceSiblings,
         freeMap: freeMap,
+        offers: offers,
         toggleDetail: toggleDetail,
         runProbe: runProbe,
       }
     },
-    [scores, expanded, busyOffer, probingAll, freeMap, toggleDetail],
+    [scores, expanded, busyOffer, probingAll, experienceSiblings, freeMap, offers, toggleDetail],
   )
 
   var panels = React.useMemo(

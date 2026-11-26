@@ -56,16 +56,20 @@
       return GATEWAY_CN.indexOf(stem[0]) >= 0 ? 'vchip-cn' : GATEWAY_OVERSEAS[stem[0]] || ''
     }
 
-    /** 「站点 × 分组」→ 胶囊色：同一分组在所有页面必须同色，所以看该分组的全部供给。 */
+    /**
+     * 「站点 × 分组」→ 胶囊色：同一分组在所有页面必须同色，所以看该分组的全部供给的聚合
+     * （免费紫 / 国产蓝 / 单一家海外厂 / 混合中性），判定复用 monitorGroupChipClass。
+     * 早先这里取「第一条供给」的厂商色，与站点卡、比价页的聚合口径不一致 —— 同一分组两个颜色。
+     */
     function gatewayGroupChip(offers, providerId, group) {
-      var first = null
-      for (var i = 0; i < offers.length; i++) {
+      var list = []
+      for (var i = 0; i < (offers || []).length; i++) {
         var offer = offers[i]
         if (!offer || offer.providerId !== providerId) continue
         if (String(offer.group || '') !== String(group || '')) continue
-        if (first == null) first = offer
+        list.push(offer)
       }
-      var chipClass = gatewayVendorChip(first && first.modelKey)
+      var chipClass = typeof monitorGroupChipClass === 'function' ? monitorGroupChipClass(list) : ''
       return h('span', { className: 'vchip ' + (chipClass || '') , title: group || '' }, group || '默认')
     }
 

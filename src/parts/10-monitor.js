@@ -1489,7 +1489,15 @@ function monitorGroupChipClass(offers) {
     if (cls && !chips[cls]) { chips[cls] = 1; count += 1 }
   }
   if (count === 0) return ''
-  if (count === 1) return Object.keys(chips)[0]
+  var keys = Object.keys(chips)
+  if (keys.length === 1) return keys[0]
+  // 全是国产（多家国产模型混在一组）仍算国产蓝，与网页版 groupChipClass 一致；
+  // 混了海外厂才回落中性灰。这条差异会让同一分组在插件与网页里两个颜色。
+  var allCn = true
+  for (var k = 0; k < keys.length; k += 1) {
+    if (keys[k] !== 'vchip-cn') { allCn = false; break }
+  }
+  if (allCn) return 'vchip-cn'
   return ''
 }
 
@@ -2283,7 +2291,7 @@ function monitorSiteCard(view, ctx) {
       h('div', null, h('div', { className: 'k' }, '余额'), h('b', { title: balanceTitle }, view.cny === null ? '—' : monitorMoney(view.cny))),
       h('div', null, h('div', { className: 'k' }, '已定价'), h('b', null, view.priced, h('span', { className: 'of' }, '/ ' + view.total))),
       h('div', null, h('div', { className: 'k' }, 'Key'), h('b', null, view.credentials.length, h('span', { className: 'of' }, '把')))),
-    h('div', { className: 'prov-tiles prov-tiles--3' },
+    h('div', { className: 'prov-tiles prov-tiles--2' },
       h('div', null, h('div', { className: 'k' }, '阈值 · 状态'),
         h('b', null,
           limit !== null && limit > 0 ? h('span', { className: 'hint', style: { margin: '0 4px 0 0' } }, '¥' + monitorMoney(limit) + ' · ') : null,
@@ -2308,19 +2316,26 @@ function monitorSiteCard(view, ctx) {
           })
         },
       })),
-      // 令牌格：badge 与按钮分两行 —— 3 格布局里这一格最窄，塞一行会把「更换」截成「更」。
-      h('div', null, h('div', { className: 'k' }, '令牌'),
-        h('b', null, tokenNode),
+      // 令牌不再单独占一格：它和续期说明是同一件事（网页版分两处写，用户觉得重复）。
+      // 状态徽章 + 手动填/换按钮都并进下面那一行，跟「自动续期 / 到期时间 / 立即续期」连成一句。
+      h('div', { className: 'prov-renew', style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', marginTop: '4px' } },
+        tokenNode,
         h('button', {
           type: 'button', className: 'ghost tiny',
           title: p.adminTokenTail ? '令牌尾号 …' + p.adminTokenTail : '未填站点令牌',
           onClick: function () { ctx.openModal(id, 'token') },
-        }, hasToken ? '更换' : '填写')),
-      // 登录态续期说明：网页版放在三格 tiles 里（.prov-renew），这里同样紧跟三格之后。
-      h('div', { className: 'prov-renew', style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', marginTop: '4px' } },
+        }, hasToken ? '更换' : '填写'),
         monitorRenewal(p, ctx))),
     keyGroups.length ? h('div', { className: 'prov-groups' },
-      h('span', { className: 'k' }, keyGroups.length + ' 个分组'),
+      // 「N 个分组」右边给一个独立的收起/展开小按钮（网页版把「收起/还有 N 个」做成第 7 个胶囊，
+      // 用户要的是标题旁的独立按钮，不再挤在胶囊流里）。
+      h('span', { className: 'k', style: { display: 'flex', alignItems: 'center', gap: '6px' } },
+        keyGroups.length + ' 个分组',
+        keyGroups.length > 6 ? h('button', {
+          type: 'button', className: 'ghost tiny',
+          title: expanded ? '只显示前 6 个分组' : '展开全部 ' + keyGroups.length + ' 个分组',
+          onClick: function () { ctx.toggleGroups(id) },
+        }, expanded ? '收起' : '展开') : null),
       h('div', { className: 'prov-group-chips' },
         (expanded ? keyGroups : keyGroups.slice(0, 6)).map(function (g) {
           // 与网页版一致：名字单独一层 .chip-name（CSS 只截断这一层，倍率标签永远可见），
@@ -2339,9 +2354,7 @@ function monitorSiteCard(view, ctx) {
             h('span', { className: 'chip-name' }, g.name || '未分组'),
             tag ? h('span', { className: tag.cls + (tag.tone ? ' ratio-tone ' + tag.tone : '') }, tag.text) : null)
         }),
-        moreGroups > 0 ? h('button', {
-          type: 'button', className: 'group-chip group-more', onClick: function () { ctx.toggleGroups(id) },
-        }, expanded ? '收起' : '还有 ' + moreGroups + ' 个') : null)) : null,
+        expanded && moreGroups > 0 ? h('span', { className: 'group-chip group-more', style: { cursor: 'default' } }, '还有 ' + moreGroups + ' 个') : null)) : null,
     h('div', { className: 'prov-actions' },
       act('login', monitorLoginIcon(14), '账号登录', '用站点后台账号密码登录，自动获取令牌并识别系别', function () { ctx.openModal(id, 'login') }, modalPane === 'login'),
       act('pick', Icon('layers', { size: 14 }), '应用分组', '选你实际买的分组，倍率立刻落到这把 Key 的模型上', function () { ctx.openModal(id, 'pick') }, modalPane === 'pick'),
@@ -2442,6 +2455,22 @@ function MonitorLoginForm(props) {
   var sessionPair = React.useState('')
   var sessionText = sessionPair[0]
   var setSessionText = sessionPair[1]
+  // 导入登录响应这块默认收着：只有「点了登录、站点要人机验证」才亮出来（网页版 409 needSessionImport 同款）。
+  // 一上来就摊开一块 textarea，会让正常能用账号密码登录的人以为必须贴 JSON。
+  var showPair = React.useState(false)
+  var showSession = showPair[0]
+  var setShowSession = showPair[1]
+  var sessionRef = React.useRef(null)
+
+  function revealSession() {
+    setShowSession(true)
+    if (typeof window !== 'undefined' && window.requestAnimationFrame) {
+      window.requestAnimationFrame(function () {
+        var node = sessionRef.current
+        if (node && typeof node.focus === 'function') node.focus()
+      })
+    }
+  }
 
   /** 导入登录响应：POST /api/providers/:id/session-import，成功后同样跑一次完整同步。 */
   function submitSession() {
@@ -2510,6 +2539,13 @@ function MonitorLoginForm(props) {
         ctx.closeModal()
         syncAfterAuth(providerId, ctx)
       } else {
+        var denied = res && res.error && typeof res.error === 'object' ? res.error : null
+        if (res && !res.ok && denied && denied.needSessionImport) {
+          setErr('')
+          revealSession()
+          ctx.notify('这个站要人机验证：请在浏览器里登录后把登录响应贴进来')
+          return
+        }
         setErr('登录失败：' + errText(res && res.error))
       }
     }
@@ -2593,9 +2629,14 @@ function MonitorLoginForm(props) {
     err ? h('p', { className: 'hint', style: { color: 'var(--danger)' } }, err) : null,
     h('p', { className: 'hint', style: { margin: '8px 0 0' } },
       '用站点后台的账号密码登录，工具会自动获取并续期令牌（Sub2API / OneAPI / NewAPI 自动识别）。凭据加密存在本机，不上传。'),
-    // 人机验证站的备用入口：验证码在浏览器里自己过，这里只接管令牌与后续续期。
-    // 与网页版 #form-session-import 同一套口径（本工具不做验证码绕过）。
-    h('div', {
+    // 人机验证站的备用入口：默认收成一行小字，点了登录被人机验证挡住（或自己点这行）才展开。
+    // 验证码在浏览器里自己过，这里只接管令牌与后续续期——与网页版 #form-session-import 同一套口径。
+    showSession ? null : h('p', { style: { margin: '10px 0 0' } },
+      h('button', {
+        type: 'button', className: 'ghost-btn',
+        onClick: revealSession,
+      }, '站点要人机验证？点这里导入登录响应')),
+    showSession ? h('div', {
       className: 'grid',
       style: { marginTop: '14px', paddingTop: '14px', borderTop: '1px dashed var(--border)' },
     },
@@ -2603,6 +2644,7 @@ function MonitorLoginForm(props) {
         '站点开了人机验证（验证码 / Turnstile / 2FA）账号密码连不上？这一步在浏览器里自己过：正常登录站点后台 → F12 → Network → 找登录请求 → 把响应 JSON 整体贴进来。有 refresh_token 就能一直自动续期；本工具不做验证码绕过。'),
       h('label', null, '登录响应（JSON，或直接贴 access token）',
         h('textarea', {
+          ref: sessionRef,
           rows: 4,
           style: { fontFamily: 'ui-monospace,monospace', fontSize: '12px' },
           placeholder: '{"data":{"access_token":"...","refresh_token":"...","expires_in":7200}}',
@@ -2612,7 +2654,8 @@ function MonitorLoginForm(props) {
         })),
       h('div', { style: { display: 'flex', justifyContent: 'flex-end', gap: '8px', marginTop: '4px' } },
         h('button', { type: 'button', className: 'ghost', disabled: busy, onClick: function () { ctx.closeModal() } }, '取消'),
-        h('button', { type: 'button', className: 'primary', disabled: busy, onClick: submitSession }, busy ? '导入中…' : '导入登录响应'))))
+        h('button', { type: 'button', className: 'primary', disabled: busy, onClick: submitSession }, busy ? '导入中…' : '导入登录响应')))
+      : null)
 }
 
 // ── 主视图 ────────────────────────────────────────────────────

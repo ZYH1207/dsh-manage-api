@@ -179,7 +179,7 @@ function decisionRow(candidate, index, decision, ctx) {
         ? h(
             'span',
             {
-              className: 'badge ' + (typeof pricingGroupChipClass === 'function' ? pricingGroupChipClass(ctx.freeMap, candidate.providerId, candidate.group) : ''),
+              className: 'badge ' + (typeof pricingGroupChipClass === 'function' ? pricingGroupChipClass(ctx.offers, candidate.providerId, candidate.group) : ''),
             },
             candidate.group,
           )
@@ -277,6 +277,36 @@ function decisionPanel(decision, ctx) {
   )
 }
 
+/**
+ * 「决策侧重」分段控件（照网页版 mode-inline）：三档离散选项，点一下写入
+ * PATCH /api/settings { decisionMode }，再重取决策。
+ * 只改排序口径、不改准入——能不能参选由下面的「放行可疑供给」独立控制，
+ * 一个开关只改一件事，否则「我把侧重调到价格，可疑站就全回来了」这种锅说不清。
+ */
+function DecisionModeSwitch(props) {
+  var modes = Array.isArray(props.modes) ? props.modes : []
+  var current = props.current || ''
+  var saving = props.saving
+  if (!modes.length) return null
+  var active = null
+  for (var i = 0; i < modes.length; i++) {
+    if (modes[i].key === current) { active = modes[i]; break }
+  }
+  return h('div', { className: 'mode-inline', style: { marginBottom: '10px' }, title: active && active.desc ? active.desc : '' },
+    h('span', { className: 'mode-inline-label' }, '决策侧重'),
+    h('div', { className: 'seg' },
+      modes.map(function (mode) {
+        return h('button', {
+          key: mode.key,
+          type: 'button',
+          className: mode.key === current ? 'active' : '',
+          title: mode.desc || mode.hint || '',
+          disabled: saving,
+          onClick: function () { if (!saving) props.onPick(mode.key) },
+        }, mode.label)
+      })))
+}
+
 function DecisionUntrustedSwitch(props) {
   var settings = props.settings
   var saving = props.saving
@@ -355,19 +385,6 @@ function DecisionView(props) {
   var pendingPair = React.useState(null)
   var pending = pendingPair[0]
   var setPending = pendingPair[1]
-
-  var mountedRef = React.useRef(true)
-  var lastFetchRef = React.useRef(0)
-  var stampRef = React.useRef('')
-  var stamp = String(at === undefined || at === null ? '' : at)
-
-  React.useEffect(function () {
-    mountedRef.current = true
-    return function () {
-      mountedRef.current = false
-    }
-  }, [])
-
   var loadDecisions = React.useCallback(
     function (force) {
       if (embedded) return
@@ -453,6 +470,49 @@ function DecisionView(props) {
   var msg = msgPair[0]
   var setMsg = msgPair[1]
 
+  // 决策侧重：档位表由 daemon 下发（state.decisionModes），当前档 state.decisionMode；
+  // 前端不另抄一份标签，否则改档位要改两处、迟早对不上。
+  var modes = Array.isArray(state.decisionModes)
+    ? state.decisionModes
+    : Array.isArray(api.state && api.state.decisionModes) ? api.state.decisionModes : []
+  var decisionMode = String(state.decisionMode || (settings && settings.decisionMode) || 'value')
+  var modeSavingPair = React.useState(false)
+  var modeSaving = modeSavingPair[0]
+  var setModeSaving = modeSavingPair[1]
+
+  function pickDecisionMode(key) {
+    var next = String(key || '')
+    if (!next || next === decisionMode || modeSaving) return
+    setModeSaving(true)
+    setMsg({ kind: 'ok', text: '正在切换排序口径…' })
+    writeOp('PATCH', '/api/settings', { decisionMode: next })
+      .then(function (res) {
+        setModeSaving(false)
+        if (!(res && res.ok)) {
+          setMsg({ kind: 'err', text: '切换失败：' + ((res && res.error && res.error.message) || res.error || '未知错误') })
+          return
+        }
+        setMsg({ kind: 'ok', text: '已切到「' + (modes.filter(function (m) { return m.key === next })[0] || {}).label + '」：下面的顺序已经按新口径重排' })
+        loadDecisions(true)
+      }, function (error) {
+        setModeSaving(false)
+        setMsg({ kind: 'err', text: '切换失败：' + (error && error.message ? error.message : String(error)) })
+      })
+  }
+
+  var mountedRef = React.useRef(true)
+  var lastFetchRef = React.useRef(0)
+  var stampRef = React.useRef('')
+  var stamp = String(at === undefined || at === null ? '' : at)
+
+  React.useEffect(function () {
+    mountedRef.current = true
+    return function () {
+      mountedRef.current = false
+    }
+  }, [])
+
+
   function saveOrder(decision, order, okText) {
     if (busy) return
     setBusy(decision.modelKey)
@@ -492,9 +552,9 @@ function DecisionView(props) {
 
   var ctx = React.useMemo(
     function () {
-      return { settings: settings, collapse: collapse, toggle: toggle, freeMap: freeMap, busy: busy, move: moveCandidate, reset: saveOrder }
+      return { settings: settings, collapse: collapse, toggle: toggle, freeMap: freeMap, offers: offers, busy: busy, move: moveCandidate, reset: saveOrder }
     },
-    [settings, collapse, toggle, freeMap, busy],
+    [settings, collapse, toggle, freeMap, offers, busy],
   )
 
   var panels = React.useMemo(
@@ -644,6 +704,12 @@ function DecisionView(props) {
           msg.text,
         )
       : null,
+    h(DecisionModeSwitch, {
+      modes: modes,
+      current: decisionMode,
+      saving: modeSaving || loading,
+      onPick: pickDecisionMode,
+    }),
     h(DecisionUntrustedSwitch, {
       settings: settings,
       loading: loading,

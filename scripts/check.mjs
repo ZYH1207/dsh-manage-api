@@ -1770,15 +1770,17 @@ try {
   if (chipSourceOk) ok('分组胶囊读聚合结果（组名 + 数值倍率 + 配色），不会退化成「未分组」')
   else fail('分组胶囊数据源', '仍读 view.groups，或聚合结果缺 label / ratio')
 
-  // 令牌格在 3 格布局里被挤成半个字（真实 GUI 里「更换」只剩「更」）：badge 与按钮分两行，
-  // 顺序名次也从 views 里带上（拖动手柄上要显示 1/2/3…）。
+  // 令牌不再是单独一格（用户：令牌组件没存在的必要）：状态徽章 + 填/换按钮并进续期那一行，
+  // 三格 tiles 变成两格，tokenNode 与 monitorRenewal 在同一行里按顺序渲染。
+  // 拖动手柄仍然要带名次（1/2/3…）。
   const bundleSrc = await readFile(join(root, 'lib/client.js'), 'utf8')
   const tokenTileOk =
-    /h\('b', null, tokenNode\),\s*h\('button', \{/.test(monitorSrc) &&
+    /h\('div', \{ className: 'prov-renew'[\s\S]{0,400}?tokenNode,[\s\S]{0,400}?hasToken \? '更换' : '填写'\)?,[\s\S]{0,160}?monitorRenewal\(p, ctx\)/.test(monitorSrc) &&
     /rank: index \+ 1/.test(monitorSrc) &&
-    /\.ma-root \.prov-tiles--3\{grid-template-columns:1\.18fr 0\.8fr 1fr!important\}/.test(bundleSrc)
-  if (tokenTileOk) ok('令牌格「更换 / 填写」不再被裁成半个字 — badge 与按钮分两行，手柄带名次')
-  else fail('令牌格裁字', '缺 badge/按钮分行、rank 或 prov-tiles--3 列宽覆盖')
+    /className: 'prov-tiles prov-tiles--2'/.test(monitorSrc) &&
+    !/className: 'prov-tiles prov-tiles--3'/.test(monitorSrc)
+  if (tokenTileOk) ok('令牌并进续期行（状态 + 填/换 + 立即续期同一行），手柄带名次')
+  else fail('令牌行', '令牌没并进 prov-renew 行、三格 tiles 没收敛成两格，或手柄缺名次')
 
 } catch (err) {
   fail('站点卡与网页端对齐', String(err && err.message ? err.message : err))
@@ -2055,12 +2057,14 @@ try {
   if (btnOk) ok('卡片右上三颗按钮收成 22px + 2px 间距，把宽度让给站点名')
   else fail('卡片右上按钮', '还是 26px 宽命中区，或没有 2px 间距')
 
-  // 名字 flex:1 抢剩余空间，再给一个 4.2em 下限：徽标太多时宁可裁徽标，也不让名字只剩一个字。
+  // 名字按内容占位（flex:0 1 auto）而不是抢满整行：这样「打开站点」外链紧贴名字右侧，
+  // 不会飘到卡片中间（用户：按钮为什么没贴着站点名）。同时保留 4.2em 下限 + 320px 上限自己省略，
+  // 徽标太多时仍先裁徽标，绝不把名字缩成一个字。
   const nameOk =
     /\.prov-id\{flex:1 1 auto;min-width:0;overflow:hidden/.test(clientSrc2) &&
-    /\.prov-id b\{flex:1 1 auto;min-width:4\.2em/.test(clientSrc2)
-  if (nameOk) ok('站点名 flex:1 + 4.2em 下限：放不下时先裁徽标，名字至少留 4 个字的位置')
-  else fail('站点名优先级', '名字没有 flex:1 或没有最小宽度下限')
+    /\.prov-id b\{flex:0 1 auto;min-width:4\.2em;max-width:320px\}/.test(clientSrc2)
+  if (nameOk) ok('站点名按内容占位 + 4.2em 下限：外链紧贴名字，放不下时先裁徽标')
+  else fail('站点名优先级', '名字还是抢满整行（外链飘走），或没有最小宽度下限')
 
   // 徽标不许抢空间，并且缩一点，347px 的卡上才放得下「类型 + 免费 N + 已暂停」三枚。
   const badgeOk =

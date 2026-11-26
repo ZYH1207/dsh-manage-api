@@ -116,9 +116,18 @@ function pricingGroupFreeMap(offers) {
   return map
 }
 
-function pricingGroupChipClass(freeMap, providerId, group) {
-  var key = String(providerId) + '\u0000' + String(group || '')
-  return freeMap[key] ? 'vchip-free' : ''
+/**
+ * 「站点 × 分组」→ 胶囊色。1:1 照网页版 groupChipOf：同一分组在所有页面必须同色，
+ * 所以只看该站该分组下全部供给的聚合（免费紫 / 国产蓝 / 单一家海外厂 / 混合中性）。
+ * 早先这里只看 freeMap，非免费分组永远无色 —— 那正是「分组徽章颜色没做全局」的根因。
+ * 参数沿用老签名（第一个参数给 offers 列表），调用方传 ctx.offers 即可。
+ */
+function pricingGroupChipClass(offers, providerId, group) {
+  var list = (Array.isArray(offers) ? offers : []).filter(function (o) {
+    return String(o.providerId) === String(providerId) && String(o.group || '') === String(group || '')
+  })
+  if (typeof monitorGroupChipClass === 'function') return monitorGroupChipClass(list)
+  return ''
 }
 
 function pricingNumberValue(value) {
@@ -179,7 +188,7 @@ function pricingRowElement(row, ctx) {
     ? h(
         'span',
         {
-          className: 'badge ' + pricingGroupChipClass(ctx.freeMap, row.providerId, row.group),
+          className: 'badge ' + pricingGroupChipClass(ctx.offers, row.providerId, row.group),
           title: '这个分组来自该行所属的 Key；同一个模型要挂到另一档套餐，就在站点页给那个分组加一把 Key',
         },
         row.group,
@@ -212,36 +221,6 @@ function pricingRowElement(row, ctx) {
               },
               '＋',
             ),
-      ),
-    ),
-    h(
-      'td',
-      null,
-      h(
-        'div',
-        { className: 'seg-mini' },
-        h(
-          'button',
-          {
-            type: 'button',
-            className: mode === 'ratio' ? 'is-on' : '',
-            disabled: lock,
-            title: '按倍率计价：实际价 = 基准价 × 倍率',
-            onClick: mode === 'ratio' ? undefined : function () { pricingSaveOffer(ctx, row.offerId, { pricingMode: 'ratio' }, '已切成「按倍率」：价格 = 基准价 × 倍率') },
-          },
-          '倍率',
-        ),
-        h(
-          'button',
-          {
-            type: 'button',
-            className: mode === 'manual' ? 'is-on' : '',
-            disabled: lock,
-            title: '按价格计价：直接填输入/输出单价',
-            onClick: mode === 'manual' ? undefined : function () { pricingSaveOffer(ctx, row.offerId, { pricingMode: 'manual' }, '已切成「按价格」：直接填输入/输出单价') },
-          },
-          '价格',
-        ),
       ),
     ),
     // 已定价的供给在本页只读：价格由 core/pricing.js 算好（倍率行 = 基准价 × 倍率，
@@ -331,7 +310,6 @@ function pricingGroupPanel(group, ctx) {
               h('th', null, '上游模型名'),
               h('th', { className: 'num' }, '缓存'),
               h('th', null, '分组'),
-              h('th', null, '模式'),
               h('th', { className: 'num' }, '输入价'),
               h('th', { className: 'num' }, '输出价'),
               h('th', null, '币种 / 单位'),
@@ -409,7 +387,7 @@ function pricingUnpricedBlock(unpriced, ctx) {
                 offer.group
                   ? h(
                       'span',
-                      { className: 'badge ' + pricingGroupChipClass(ctx.freeMap, offer.providerId, offer.group) },
+                      { className: 'badge ' + pricingGroupChipClass(ctx.offers, offer.providerId, offer.group) },
                       offer.group,
                     )
                   : null,
@@ -653,9 +631,9 @@ function PricesView(props) {
 
   var ctx = React.useMemo(
     function () {
-      return { settings: settings, scores: scores, nameMap: nameMap, freeMap: freeMap, collapse: collapse, toggle: toggle, benchmarks: benchmarks, busy: busy, setBusy: setBusy, setMsg: setMsg, reload: props.onReload, dupFor: dupFor, setDupFor: setDupFor }
+      return { settings: settings, scores: scores, nameMap: nameMap, freeMap: freeMap, offers: offers, collapse: collapse, toggle: toggle, benchmarks: benchmarks, busy: busy, setBusy: setBusy, setMsg: setMsg, reload: props.onReload, dupFor: dupFor, setDupFor: setDupFor }
     },
-    [settings, scores, nameMap, freeMap, collapse, toggle, benchmarks, busy, dupFor],
+    [settings, scores, nameMap, freeMap, offers, collapse, toggle, benchmarks, busy, dupFor],
   )
 
   var panels = React.useMemo(
