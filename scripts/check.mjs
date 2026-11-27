@@ -2221,6 +2221,43 @@ try {
   fail('四页对齐', String(err && err.message ? err.message : err))
 }
 
+// ── 三页骨架按网页版 0.5 重排（2026-11-27）──────────────────────────
+try {
+  const monSrc7 = await readFile(join(root, 'src/parts/10-monitor.js'), 'utf8')
+  const pricingSrc7 = await readFile(join(root, 'src/parts/50-pricing.js'), 'utf8')
+  const decSrc7 = await readFile(join(root, 'src/parts/60-decision.js'), 'utf8')
+
+  const decOk =
+    /DECISION_ORDER_REASON_LABEL/.test(decSrc7) &&
+    /function decisionSortValue\(/.test(decSrc7) &&
+    /function decisionSortCell\(/.test(decSrc7) &&
+    /function decisionHitCell\(/.test(decSrc7) &&
+    /'首字TTFS'/.test(decSrc7) && /'输出速度TPS'/.test(decSrc7) &&
+    /'排序键'/.test(decSrc7) && /'命中率'/.test(decSrc7) &&
+    /className: 'toolbar'/.test(decSrc7) && /inline: true/.test(decSrc7) &&
+    !/'有效成本'/.test(decSrc7) && !/'分组'/.test(decSrc7)
+  if (decOk) ok('决策页九列：# / 站点 / 首字TTFS / 输出速度TPS / 价格 / 质量 / 排序键 / 命中率 / 状态，工具条并成一行')
+  else fail('决策页九列', '列没按网页端排，或缺排序键/命中率列、分组或有效成本列还占着位置、工具条没合并')
+
+  const pricingOk7 =
+    /h\('th', null, '上游模型名'\)/.test(pricingSrc7) &&
+    !/'币种 \/ 单位'/.test(pricingSrc7) &&
+    !/h\('th', null, '首字'\)/.test(pricingSrc7) &&
+    /'综合成本'/.test(pricingSrc7)
+  if (pricingOk7) ok('比价页九列：站点 / 上游模型名 / 缓存 / 分组 / 输入价 / 输出价 / 倍率 / 综合成本 / 价差')
+  else fail('比价页九列', '币种/单位或首字列还在，或综合成本列丢了')
+
+  const monOk7 =
+    /'prov-tiles prov-tiles--3'/.test(monSrc7) &&
+    !/'prov-renew'/.test(monSrc7) &&
+    /MonitorSyncPane/.test(monSrc7) &&
+    /'同步详情'/.test(monSrc7)
+  if (monOk7) ok('站点页三格 tiles（阈值·状态｜充值汇率｜自动续期）+ 同步详情回执窗格')
+  else fail('站点页三格', '续期瓦片没并进第三格，或同步详情窗格没接上')
+} catch (err) {
+  fail('三页骨架对齐', String(err && err.message ? err.message : err))
+}
+
 // ── 站点/登录/决策侧重/分组配色按网页版重排（2026-11-26）──────────────
 try {
   const monSrc6 = await readFile(join(root, 'src/parts/10-monitor.js'), 'utf8')
