@@ -3237,11 +3237,17 @@ function MonitorView(props) {
           dropZone('prev', '放到上一页'),
           siteCards,
           dropZone('next', '放到下一页')))
-    : h('div', { className: 'sites-section' }, h(Empty, {
-        title: '还没有站点',
-        desc: '先添加一个中转站，填上它的地址和一个 Key，就能拉取模型列表开始比价。',
-        action: addSiteBtn,
-      }))
+    : h('div', { className: 'sites-section' }, h('div', { className: 'empty' },
+        h('h3', null, '第一次用：三步把站点接进来'),
+        h('ol', {
+          style: { textAlign: 'left', display: 'inline-block', margin: '10px 0 0', paddingLeft: '20px', lineHeight: 1.9 },
+        },
+        h('li', null, '点下面的「新增站点」，填站点地址（形如 https://api.example.com）和名字。'),
+        h('li', null, '进卡片里的「密钥」加一把 Key —— 拉模型、比价、探测都靠它。'),
+        h('li', null, '点「完整同步」读模型、落价、识别分组；再点「账号登录」一次，余额和账单之后会自动续。')),
+        h('p', { className: 'hint', style: { margin: '10px 0 12px' } },
+          '这个插件自带运行时，不需要另外安装 ManageAPI；数据落在 ' + '~/.manage-api。'),
+        addSiteBtn))
 
   var noticeBar = notice ? h('div', { className: 'notice' + (notice.tone === 'warn' ? ' danger' : '') },
     h('span', { className: 'name' }, notice.tone === 'warn' ? '操作失败' : '操作完成'),

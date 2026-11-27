@@ -2357,6 +2357,56 @@ try {
   fail('网页版重排对齐', String(err && err.message ? err.message : err))
 }
 
+// ── 内嵌运行时：只装插件也应该能用（2026-11-27）──────────────────────
+try {
+  const pkgB = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'))
+  const runtimeB = await readFile(join(root, 'lib', 'runtime.js'), 'utf8')
+  const routesB = await readFile(join(root, 'lib', 'routes.js'), 'utf8')
+  const shellB = await readFile(join(root, 'lib', 'client.js'), 'utf8')
+  const monB = await readFile(join(root, 'src/parts/10-monitor.js'), 'utf8')
+  const bundleScript = await readFile(join(root, 'scripts', 'bundle-runtime.mjs'), 'utf8')
+
+  const shipOk =
+    Array.isArray(pkgB.files) && pkgB.files.includes('runtime') &&
+    pkgB.scripts && pkgB.scripts.prepack === 'node scripts/bundle-runtime.mjs' &&
+    !(pkgB.peerDependencies && pkgB.peerDependencies['manage-api'])
+  if (shipOk) ok('发布包带 runtime/（prepack 自动打包，不再要求用户另装 manage-api）')
+  else fail('运行时打包', 'files 里没有 runtime，或 prepack 没接上，或还留着 optional peer 依赖')
+
+  // 内嵌必须排在 dependency 之前：内嵌版本和面板同一次发布，版本口径最稳
+  // 注意别用 docstring 里的示例文本做锚点（注释里也提到过这两条路径）
+  const embeddedIdx = runtimeB.indexOf("candidates.push([join(here, '..', 'runtime'), 'embedded'])")
+  const depIdx = runtimeB.indexOf("const pkgPath = requireFromHere.resolve('manage-api/package.json')")
+  const orderOk = embeddedIdx > 0 && depIdx > 0 && embeddedIdx < depIdx && /export function runtimeManifest/.test(runtimeB)
+  if (orderOk) ok('运行时解析：内嵌优先于 npm 依赖，并带 runtime.json 清单')
+  else fail('运行时解析顺序', '内嵌候选没排在依赖之前，或缺 runtimeManifest')
+
+  const reportOk =
+    /runtimeInfo/.test(routesB) && /runtime: typeof runtimeInfo === 'function'/.test(routesB) &&
+    /runtimeBadge/.test(shellB) && /缺运行时/.test(shellB)
+  if (reportOk) ok('面板顶栏显示「运行时 x.y.z」，缺运行时给红色徽章与候选路径')
+  else fail('运行时可见性', 'health 没报 runtime，或面板没有运行时徽章')
+
+  // 首次使用：页面必须给出「加站点 → 加 Key → 完整同步」三步，而不是一句空提示
+  const firstRunOk =
+    /第一次用：三步把站点接进来/.test(monB) &&
+    /点下面的「新增站点」/.test(monB) &&
+    /进卡片里的「密钥」加一把 Key/.test(monB) &&
+    /点「完整同步」读模型/.test(monB) &&
+    /插件自带运行时/.test(monB)
+  if (firstRunOk) ok('首次使用空态给出三步引导（新增站点 / 密钥 / 完整同步）')
+  else fail('首次使用引导', '空态还是一句话，用户不知道下一步做什么')
+
+  const copiesOk =
+    /PARTS = \['core', 'daemon'\]/.test(bundleScript) &&
+    /runtime\.json/.test(bundleScript) &&
+    /保留已有的 runtime\//.test(bundleScript)
+  if (copiesOk) ok('打包脚本只拷 core/ + daemon/，并写 runtime.json（拷不到源就保留旧产物）')
+  else fail('打包脚本', '没限制拷贝范围，或缺少 runtime.json / 兜底逻辑')
+} catch (err) {
+  fail('内嵌运行时', String(err && err.message ? err.message : err))
+}
+
 // ── 结果 ────────────────────────────────────────────────────────────console.log('')
 if (failures.length) {
   console.error(`✗ ${failures.length} 项失败：`)

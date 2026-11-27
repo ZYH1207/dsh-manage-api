@@ -1,0 +1,1066 @@
+/**
+ * 出站请求层：从站点拉模型列表、尽力探测余额。
+ *
+ * 刻意保守：余额接口各家实现不一（one-api 要系统令牌，new-api 又不同），
+ * 拉不到就如实返回原因，绝不猜一个数字填进台账。
+ */
+import { fetchModelPlaza, flattenPlaza } from './model-plaza.js'
+import { readVendorBalance } from './balance.js'
+
+function describeHttpError(status, bodyText) {
+  const snippet = String(bodyText || '').slice(0, 180).replace(/\s+/g, ' ').trim()
+  if (status === 401 || status === 403) return `Key 无效或无权限（HTTP ${status}）${snippet ? `：${snippet}` : ''}`
+  if (status === 404) return `接口不存在（HTTP 404），检查地址是否该带 /v1`
+  if (status === 429) return `被限流（HTTP 429）`
+  if (status >= 500) return `站点异常（HTTP ${status}）${snippet ? `：${snippet}` : ''}`
+  return `请求失败（HTTP ${status}）${snippet ? `：${snippet}` : ''}`
+}
+
+async function requestJson(url, { apiKey, userId, timeoutMs = 15000, headers = {}, method = 'GET', body } = {}) {
+  let response
+  try {
+    response = await fetch(url, {
+      method,
+      headers: {
+        Accept: 'application/json',
+        ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+        ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+        // new-api 的管理接口要求带上登录用户 id，否则拿 access_token 也一律 401
+        ...(userId ? { 'New-Api-User': String(userId) } : {}),
+        ...headers,
+      },
+      body: body === undefined ? undefined : String(body),
+      signal: AbortSignal.timeout(timeoutMs),
+    })
+  } catch (error) {
+    if (error?.name === 'TimeoutError') throw new Error(`请求超时（${timeoutMs}ms）：${url}`)
+    const cause = error?.cause?.code || error?.code || error?.message || 'unknown'
+    throw new Error(`连接失败（${cause}）：${url}`)
+  }
+  const text = await response.text()
+  if (!response.ok) {
+    const error = new Error(describeHttpError(response.status, text))
+    // 调用方要区分「令牌失效」和「网络/结构问题」，所以把状态码挂到错误上
+    error.status = response.status
+    throw error
+  }
+  try {
+    return JSON.parse(text)
+  } catch {
+    // 返回 HTML 而不是 JSON，几乎都是「地址填成了后台网页」——把排查方向直接说出来，
+    // 否则用户只能看到一串 <!doctype html>，不知道该改什么
+    const looksHtml = /^\s*<(!doctype|html)/i.test(text)
+    const shown = text.slice(0, 120).replace(/\s+/g, ' ')
+    if (looksHtml) {
+      throw new Error(
+        `返回的是网页而不是 JSON 接口（${url}）。多半是「地址」被填成了后台页面——` +
+          `应该填 API 端点，形如 https://站点域名/v1，不要带 /dashboard、/console 这类后台路径。返回片段：${shown}`,
+      )
+    }
+    throw new Error(`返回的不是 JSON（${url}）：${shown}`)
+  }
+}
+
+/**
+ * 从 baseUrl 里取「协议 + 主机」。
+ *
+ * 协议必须跟着用户填的走：自建/内网站点多半是纯 http（常带端口），硬拼 https 连都连不上。
+ * 之前这几处都写死了 https，导致这类站的「识别分组」「令牌列表」「余额」全部失败。
+ */
+function originOf(baseUrl, { stripApiPrefix = false } = {}) {
+  const match = String(baseUrl || '').match(/^(https?):\/\/([^/]+)/i)
+  if (!match) return ''
+  const host = stripApiPrefix ? match[2].replace(/^api\./i, '') : match[2]
+  return `${match[1].toLowerCase()}://${host}`
+}
+
+/** 同一站点可能有 api. 前缀，两种主机都值得试一次（去重、保持顺序） */
+function originCandidates(baseUrl) {
+  const list = [originOf(baseUrl), originOf(baseUrl, { stripApiPrefix: true })]
+  return [...new Set(list.filter(Boolean))]
+}
+
+/** one-api 系的 quota 是内部计费单位（1/500000 美元），换算成美元展示 */
+const QUOTA_PER_USD = 500000
+function quotaToUsd(quota) {
+  return Math.round((quota / QUOTA_PER_USD) * 100) / 100
+}
+
+/** 各调用场景的默认超时（毫秒）：集中定义，站点协议差异一眼可见 */
+const TIMEOUTS = {
+  listModels: 15000,
+  detectKind: 5000,
+  balance: 10000,
+  announcements: 8000,
+  siteSpend: 20000,
+  siteUsage: 15000,
+  tokenList: 15000,
+  login: 12000,
+}
+
+/** 兼容几种常见返回形态，抽出模型 id 列表。 */function extractModelIds(payload) {
+  const list = Array.isArray(payload) ? payload : payload?.data || payload?.models || []
+  const ids = []
+  for (const item of list) {
+    if (typeof item === 'string') ids.push(item)
+    else if (item && typeof item === 'object') {
+      const id = item.id || item.model || item.name
+      if (id) ids.push(String(id))
+    }
+  }
+  return [...new Set(ids)].sort((a, b) => a.localeCompare(b))
+}
+
+/**
+ * 拉取模型列表。成功即代表这条 Key 到该站是通的。
+ * @returns {{models:string[], raw:number, elapsedMs:number}}
+ */
+export async function listModels({ baseUrl, apiKey, timeoutMs = TIMEOUTS.listModels }) {
+  // API 端点允许为空（新建站点时只填网站地址，端点在加 Key 时才填）。
+  // 这里必须拦住：否则会拼出 "null/models" 这种请求，报错完全看不懂
+  if (!String(baseUrl || '').trim()) {
+    throw new Error('这个站点还没有填 API 端点。在「密钥」面板里填上 https://站点域名/v1 再同步')
+  }
+  const url = `${String(baseUrl).replace(/\/+$/, '')}/models`
+  const started = Date.now()
+  const payload = await requestJson(url, { apiKey, timeoutMs })
+  const models = extractModelIds(payload)
+  if (models.length === 0) {
+    throw new Error('接口通了但没有返回任何模型，可能是该站未开放 /v1/models')
+  }
+  return { models, raw: models.length, elapsedMs: Date.now() - started }
+}
+
+/**
+ * 探测站点系别（只读，不改任何数据）。判定依据（见 README 路线图「站点登录态」）：
+ *   GET /api/status  有 quota_per_unit / chat_link / announcements → one-api 系
+ *                    且 data.version 有值，或 GET /api/pricing 也通  → new-api
+ *   GET /api/v1/settings/public 或 /api/v1/groups/available 通       → sub2api
+ *   都不通                                                            → unknown
+ *
+ * 探测失败（网络/超时）与「确定没有」都返回 unknown——调用方不阻断保存。
+ *
+ * @returns {Promise<{kind:'one-api'|'new-api'|'sub2api'|'unknown', evidence:string}>}
+ */
+export async function detectProviderKind({ baseUrl, timeoutMs = TIMEOUTS.detectKind, adminToken = '' } = {}) {
+  const origins = originCandidates(baseUrl)
+  let sawStatus = false
+  let statusHint = ''
+
+  // 识别请求带上 adminToken / API Key：部分站的系别特征接口需要登录才可达
+  // （匿名探测返回 401/403 时带令牌重试往往就通了），不带就只能靠匿名可达的特征
+  for (const origin of origins) {
+    // ---- one-api / new-api 系：/api/status 是公共接口
+    try {
+      const payload = await requestJson(`${origin}/api/status`, { timeoutMs, apiKey: adminToken })
+      const data = payload?.data ?? payload
+      const hints = ['quota_per_unit', 'chat_link', 'announcements', 'version', 'start_time']
+      const hit = hints.filter((k) => data && data[k] !== undefined)
+      if (hit.length > 0) {
+        sawStatus = true
+        // new-api 在 status 里带 version；没有 version 但 /api/pricing 通也是 new-api
+        if (data.version) {
+          return { kind: 'new-api', evidence: `/api/status 带 version=${String(data.version).slice(0, 40)}` }
+        }
+        statusHint = `status 命中 ${hit.join(',')}`
+        try {
+          await requestJson(`${origin}/api/pricing`, { timeoutMs, apiKey: adminToken })
+          return { kind: 'new-api', evidence: `${statusHint}；/api/pricing 通（new-api 特有）` }
+        } catch {
+          return { kind: 'one-api', evidence: statusHint }
+        }
+      }
+    } catch {
+      /* 下一个 origin / 下一类探测 */
+    }
+
+    // ---- Sub2API：/api/v1/settings/public 或 /api/v1/groups/available。
+    // groups/available 常要求登录，带令牌能识别出匿名探测不出的站
+    for (const path of ['/api/v1/settings/public', '/api/v1/groups/available']) {
+      try {
+        await requestJson(`${origin}${path}`, { timeoutMs, apiKey: adminToken })
+        return { kind: 'sub2api', evidence: `${path} 通（Sub2API 专用）` }
+      } catch {
+        /* 下一个 */
+      }
+    }
+  }
+
+  return {
+    kind: 'unknown',
+    evidence: sawStatus ? `status 可达但无系别特征（${statusHint || '空'}）` : '各系特征接口均不可达',
+  }
+}
+
+/**
+ * 尽力读取余额。读不到是常态，返回原因供界面提示，不抛错。
+ *
+ * 现实情况：one-api / new-api 的 /api/user/self 需要「用户访问令牌」（登录后
+ * 在设置里生成），不是 sk- key；不少站直接关了这些接口；自建网关更是只有 /v1/*。
+ * 所以失败时给出可执行的建议，而不是一个技术错误码。
+ *
+ * kind 已知的站走确定性单路径（不再把另一个系的端点白试一遍）；
+ * unknown / 缺省保留双路径盲试探（判定失败的兜底，不劣于现状）。
+ *
+ * @returns {{ok:boolean, remaining?:number, currency?:string, reason?:string}}
+ */
+export async function tryBalance({ baseUrl, apiKey, adminToken, kind, timeoutMs = TIMEOUTS.balance }) {
+  // 模型厂商有专用余额接口，先试它——这类接口不认 one-api 的 /api/user/self
+  const vendor = await readVendorBalance({ baseUrl, apiKey, timeoutMs, requestJson })
+  if (vendor) return vendor
+
+  const origins = originCandidates(baseUrl)
+
+  // 统一错误变量：admin 分支与 sk- 分支共用。
+  // 必须声明在 admin 分支**之前**——此前它声明在下面的 sk- 分支，而 admin 分支的 catch
+  // 先给它赋值，命中 TDZ 抛出 `Cannot access 'lastError' before initialization`：
+  // 于是「管理令牌失效」被降级成一句 JS 报错，带令牌但失效的站点余额永远刷不出来。
+  let lastError = null
+
+  // 有管理令牌时优先走账户接口：Sub2API 用 /api/v1/user/profile，one-api 系用 /api/user/self
+  if (adminToken) {
+    // 单独记鉴权失败：多 origin 轮询时「A 域名 401 + B 域名 404」的最后错误是 404，
+    // 只记最后错误会把令牌失效漏掉——令牌永远不标红
+    let authError = null
+    // 系别已知的站只走自己的路径（/api/v1/user/profile 是 Sub2API 专用，
+    // /api/user/self 是 one-api/new-api 系）；unknown 保留双路径盲试探
+    const adminPaths =
+      kind === 'sub2api'
+        ? ['/api/v1/user/profile']
+        : kind === 'one-api' || kind === 'new-api'
+          ? ['/api/user/self']
+          : ['/api/v1/user/profile', '/api/user/self']
+    for (const origin of origins) {
+      for (const path of adminPaths) {
+        try {
+          const payload = await requestJson(`${origin}${path}`, { apiKey: adminToken, timeoutMs })
+          const data = payload?.data ?? payload
+          // Sub2API 这类直接给货币值；这类中转站几乎都按美元计价，
+          // 只有明确写了 currency 才当人民币
+          const money = data?.balance ?? data?.credits
+          if (typeof money === 'number') {
+            return {
+              ok: true,
+              remaining: money,
+              currency: String(data?.currency || '').toUpperCase() === 'CNY' ? 'CNY' : 'USD',
+              via: 'admin-token',
+            }
+          }
+          // one-api / new-api 的 quota 是内部计费单位（1/500000 美元），不是钱
+          const quota = data?.quota ?? data?.remain_quota ?? data?.remaining
+          if (typeof quota === 'number') {
+            return {
+              ok: true,
+              remaining: quotaToUsd(quota),
+              currency: 'USD',
+              via: 'admin-token-quota',
+            }
+          }
+          return {
+            ok: false,
+            reason: `管理接口通了，但没认出余额字段。返回片段：${JSON.stringify(data).slice(0, 140)}`,
+          }
+        } catch (error) {
+          lastError = error
+          if (/HTTP (401|403)/.test(String(error?.message || ''))) authError = error
+        }
+      }
+    }
+    if (authError) {
+      return { ok: false, reason: '管理令牌已失效（401），请重新从浏览器复制一个，或手动填余额。' }
+    }
+  }
+
+  // 回落到 sk- key 的老路
+  // 注意：这里只剥 /v1 尾巴、保留用户填的子路径（与 originOf 的「只留协议+主机」不同——
+  // 挂在反代子路径下的站要带上那段路径才能命中接口）
+  const origin = String(baseUrl).replace(/\/v\d+\/?$/i, '').replace(/\/+$/, '')
+  const candidates = [`${origin}/api/user/self`, `${origin}/api/user/dashboard`]
+  // lastError 已在函数开头（admin 分支之前）声明，这里复用同一个变量
+
+  for (const url of candidates) {
+    try {
+      const payload = await requestJson(url, { apiKey, timeoutMs })
+      const data = payload?.data ?? payload
+      const remaining = data?.quota ?? data?.balance ?? data?.remain_quota
+      if (typeof remaining === 'number') {
+        // one-api 的 quota 单位是 1/500000 美元，换算成美元更直观
+        const isQuota = data?.quota !== undefined
+        return {
+          ok: true,
+          remaining: isQuota ? quotaToUsd(remaining) : remaining,
+          // 裸 balance 字段多半是美元余额；只有站点显式声明 CNY 才算人民币
+          currency: isQuota || String(data?.currency || '').toUpperCase() !== 'CNY' ? 'USD' : 'CNY',
+        }
+      }
+      return { ok: false, reason: '接口能访问，但返回里没有可识别的余额字段（quota / balance）' }
+    } catch (error) {
+      lastError = error
+    }
+  }
+
+  const message = lastError?.message || ''
+  if (message.includes('404')) {
+    return {
+      ok: false,
+      reason:
+        '该站没有对 API Key 开放余额接口（返回 404）。可以在 Key 那行点「令牌」填一个后台登录令牌，或者直接手动填余额。',
+    }
+  }
+  if (message.includes('401') || message.includes('403')) {
+    return {
+      ok: false,
+      reason: '余额接口需要「用户访问令牌」，不是 sk- key。点 Key 那行的「令牌」填一个，或者手动填余额。',
+    }
+  }
+  return { ok: false, reason: `余额接口不可用：${message || '未知原因'}。可手动填余额。` }
+}
+
+/**
+ * 多把 Key 依次试余额，任何一把成功即返回；全失败时返回最后一次的结果。
+ * 背景：用户常常在旧 Key 过期后又加新的，「只试第一把」会让余额永远失败，
+ * 而模型同步（sync 路由）早就改成所有 Key 都试了，两边口径应当一致。
+ * 管理令牌失效时换 Key 也救不了，直接短路返回。
+ */
+export async function tryBalanceWithKeys({ baseUrl, apiKeys = [], adminToken, timeoutMs = 10000 }) {
+  const keys = apiKeys.filter(Boolean)
+  if (keys.length === 0) return tryBalance({ baseUrl, apiKey: '', adminToken, timeoutMs })
+  let last = null
+  for (const apiKey of keys) {
+    const result = await tryBalance({ baseUrl, apiKey, adminToken, timeoutMs })
+    if (result.ok) return result
+    last = result
+    if (adminToken && String(result.reason || '').includes('管理令牌已失效')) return result
+  }
+  return last
+}
+
+/**
+ * 拉取「可用渠道」列表（Sub2API 的 /api/v1/channels/available）。
+ *
+ * 结构是三层嵌套，分组藏在第二层：
+ *   data[] → { name(渠道名), platforms[] → { groups[], supported_models[] } }
+ * 每个 group 有 rate_multiplier（倍率），每个 model 有 pricing（原价）。
+ *
+ * 这个接口比模型广场更通用——不需要站开启广场，有登录令牌就能读。
+ *
+ * @returns {Promise<{groups:Array, models:Array, raw:any}>}
+ */
+export async function fetchAvailableChannels({ baseUrl, adminToken, timeoutMs = 10000 }) {
+  const origin = originOf(baseUrl, { stripApiPrefix: true })
+  if (!origin) throw new Error('这个站点还没有填 API 端点。在「密钥」面板里填上 https://站点域名/v1 再试')
+  const payload = await requestJson(`${origin}/api/v1/channels/available`, {
+    apiKey: adminToken,
+    timeoutMs,
+  })
+
+  const channels = Array.isArray(payload)
+    ? payload
+    : Array.isArray(payload?.data)
+      ? payload.data
+      : []
+
+  const groups = []
+  const models = []
+  for (const channel of channels) {
+    if (!channel || typeof channel !== 'object') continue
+    for (const platform of channel.platforms || []) {
+      for (const group of platform.groups || []) {
+        if (!group?.name) continue
+        groups.push({
+          name: String(group.name),
+          rate: group.rate_multiplier === null || group.rate_multiplier === undefined
+            ? null
+            : Number(group.rate_multiplier),
+          peakEnabled: Boolean(group.peak_rate_enabled),
+          peakRate: group.peak_rate_multiplier ? Number(group.peak_rate_multiplier) : null,
+          platform: platform.platform || null,
+          channel: channel.name || null,
+        })
+      }
+      for (const model of platform.supported_models || []) {
+        if (!model?.name) continue
+        const p = model.pricing || {}
+        // 站方给的是「每 token 单价」，界面用「每百万 token」，乘 1e6。
+        // 0.8e-6 * 1e6 在浮点下是 0.7999999999999999，所以统一收敛到 6 位。
+        const perM = (v) => (v === null || v === undefined ? null : Math.round(Number(v) * 1e6 * 1e6) / 1e6)
+        models.push({
+          name: String(model.name),
+          platform: platform.platform || null,
+          inPrice: perM(p.input_price),
+          outPrice: perM(p.output_price),
+          cacheReadPrice: perM(p.cache_read_price),
+        })
+      }
+    }
+  }
+
+  return { groups, models, raw: payload }
+}
+
+/**
+ * 拉站点公告。多数站点是公共接口，不需要登录：
+ *   new-api / one-api 系  GET /api/status → announcements[]
+ *   sub2api                GET /api/v1/announcements → [{ id, title, content, ... }]
+ *
+ * 读不到就当没有——公告是锦上添花，不该让整轮采集失败。
+ *
+ * @returns {Promise<Array<{sourceKey:string, title:string, content:string, publishedAt:string|null}>>}
+ */
+export async function fetchAnnouncements({ baseUrl, apiKey, adminToken, kind, timeoutMs = TIMEOUTS.announcements }) {
+  const origins = originCandidates(baseUrl)
+  const token = adminToken || apiKey
+  const out = []
+  const seen = new Set()
+  // 系别已知的站只试自己的公告来源；unknown 双路都试
+  const tryStatus = kind !== 'sub2api'
+  const trySub2api = kind === 'sub2api' || kind === undefined || kind === null || kind === 'unknown'
+
+  const push = (raw) => {
+    if (!raw) return
+    const title = String(raw.title || raw.subject || '').trim()
+    const content = String(raw.content || raw.body || raw.text || raw.message || '').trim()
+    if (!title && !content) return
+    const publishedAt =
+      raw.publishDate || raw.published_at || raw.starts_at || raw.created_at || raw.updated_at || null
+    // 没有 id 的站点用「标题 + 发布时间」当幂等键——用下标会在列表变化时重复入库
+    const key =
+      raw.id !== undefined && raw.id !== null
+        ? `id:${raw.id}`
+        : `t:${title.slice(0, 60)}|${publishedAt ? new Date(publishedAt).toISOString() : ''}`
+    if (seen.has(key)) return
+    seen.add(key)
+    out.push({
+      sourceKey: key,
+      title: title || content.slice(0, 60),
+      content,
+      publishedAt: publishedAt ? new Date(publishedAt).toISOString() : null,
+    })
+  }
+
+  for (const origin of origins) {
+    // 1) new-api / one-api 系：/api/status 里的 announcements 数组
+    if (tryStatus) {
+      try {
+        const payload = await requestJson(`${origin}/api/status`, { apiKey: token, timeoutMs })
+        const data = payload?.data ?? payload
+        const list = Array.isArray(data) ? data : data?.announcements
+        if (Array.isArray(list)) for (const item of list) push(item)
+        if (out.length > 0) return out
+      } catch {
+        /* 试下一个接口 */
+      }
+    }
+
+    // 2) sub2api：/api/v1/announcements
+    if (trySub2api) {
+      try {
+        const payload = await requestJson(`${origin}/api/v1/announcements`, { apiKey: token, timeoutMs })
+        const data = payload?.data ?? payload
+        const list = Array.isArray(data) ? data : Array.isArray(data?.items) ? data.items : []
+        for (const item of list) push(item)
+        if (out.length > 0) return out
+      } catch {
+        /* 试下一个主机 */
+      }
+    }
+  }
+
+  return out
+}
+/**
+ * 拉取站点自己的账单（按天）。
+ *
+ * 为什么必须读站点账单、而不是拿网关记录的 token 乘单价：
+ *   - 上游有相当比例请求不返回 usage，网关只能记 0（实测约 26% 的 token 缺失）
+ *   - 上游的 prompt_tokens_details.cached_tokens 不稳定（同一站同一天，
+ *     有时报 553216、有时报 128），拿它做减法还原净值不可信
+ * 站点账单是它自己算的账，不会错——「实际消费」就该用它。
+ *
+ * **必须翻页拉全**：单页上限 1000 条，而高峰期一天能到 995+ 条，只读第一页
+ * 会静默少算（实测 10-27 漏了 192 次 / $0.76）。分页上限兜底 20 页（2 万条），
+ * 防止站点忽略 page 参数时死循环。
+ *
+ * @returns {{actualCost:number, totalCost:number, requests:number,
+ *            inputTokens:number, cacheReadTokens:number, outputTokens:number,
+ *            fetchedAt:string, truncated:boolean}}
+ */
+export async function fetchSiteDailySpend({ baseUrl, adminToken, date, timeoutMs = TIMEOUTS.siteSpend }) {
+  const origin = originOf(baseUrl, { stripApiPrefix: true })
+  if (!origin) throw new Error('这个站点还没有填 API 端点。在「密钥」面板里填上 https://站点域名/v1 再试')
+  const day = String(date || '').slice(0, 10)
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) throw new Error(`日期格式不对：${date}`)
+
+  const PAGE_SIZE = 1000
+  const MAX_PAGES = 20
+  const items = []
+  let truncated = false
+  let seenTotal = null
+
+  for (let page = 1; page <= MAX_PAGES; page += 1) {
+    const url = `${origin}/api/v1/usage?start_date=${day}&end_date=${day}&page=${page}&page_size=${PAGE_SIZE}`
+    const payload = await requestJson(url, { apiKey: adminToken, timeoutMs })
+    const batch = payload?.data?.items
+    if (!Array.isArray(batch)) throw new Error('站点返回里没有 usage 明细')
+    if (seenTotal === null && Number.isFinite(Number(payload?.data?.total))) {
+      seenTotal = Number(payload.data.total)
+    }
+    items.push(...batch)
+    // 不足一页 = 已到末尾；或已取满站点声明的 total
+    if (batch.length < PAGE_SIZE) break
+    if (seenTotal !== null && items.length >= seenTotal) break
+    if (page === MAX_PAGES) truncated = true
+  }
+  // 站点声明了总数却拿不够，也标成不完整，界面据此提示
+  if (seenTotal !== null && items.length < seenTotal) truncated = true
+
+  let actualCost = 0
+  let totalCost = 0
+  let inputTokens = 0
+  let cacheReadTokens = 0
+  let outputTokens = 0
+  for (const item of items) {
+    actualCost += Number(item.actual_cost) || 0
+    totalCost += Number(item.total_cost) || 0
+    inputTokens += Number(item.input_tokens) || 0
+    cacheReadTokens += Number(item.cache_read_tokens) || 0
+    outputTokens += Number(item.output_tokens) || 0
+  }
+  return {
+    actualCost: Math.round(actualCost * 1e6) / 1e6,
+    totalCost: Math.round(totalCost * 1e4) / 1e4,
+    // 条数以实际拉到的明细为准：站点的 total 字段可能是「当前筛选下的总数」，
+    // 翻页没拉全时两者不一致，用 items.length 才不会虚报
+    requests: items.length,
+    inputTokens,
+    cacheReadTokens,
+    outputTokens,
+    // 拉取时刻：当天账单还在增长，界面要标「截至 HH:mm」，否则会被当成实时值
+    fetchedAt: new Date().toISOString(),
+    truncated,
+  }
+}
+
+export async function fetchSiteUsage({ baseUrl, adminToken, timeoutMs = TIMEOUTS.siteUsage }) {
+  const origin = originOf(baseUrl, { stripApiPrefix: true })
+  if (!origin) throw new Error('这个站点还没有填 API 端点。在「密钥」面板里填上 https://站点域名/v1 再试')
+  const paths = ['/api/v1/usage/summary', '/api/v1/usage/stats', '/api/v1/user/profile']
+
+  const results = {}
+  for (const path of paths) {
+    try {
+      results[path] = await requestJson(`${origin}${path}`, { apiKey: adminToken, timeoutMs })
+    } catch (error) {
+      results[path] = { __error: error.message }
+    }
+  }
+  return results
+}
+
+/**
+ * 读站点的「令牌列表」——每把 Key 在后台属于哪个分组，站点自己最清楚。
+ *
+ * 两类站的接口不同，按优先级试：
+ *   Sub2API   GET /api/v1/keys        → { data: { items: [{ key, name, group: { name, rate_multiplier } }] } }
+ *   one-api   GET /api/token/?p=0...  → { data: { items: [{ key, name, group: '分组名' }] } }
+ *
+ * Sub2API 那条更好：它把 group 展开成对象，连倍率一起给了，
+ * 所以连「模型广场」都不用读，站慢的时候也能用。
+ *
+ * @returns {Promise<{items:Array<{name,key,group,rate}>, raw:any, source:string}>}
+ */
+export async function fetchTokenList({ baseUrl, adminToken, timeoutMs = TIMEOUTS.tokenList }) {
+  const origins = originCandidates(baseUrl)
+
+  const attempts = [
+    { path: '/api/v1/keys', source: 'sub2api' },
+    { path: '/api/token/?p=0&size=100', source: 'one-api' },
+    { path: '/api/token?p=0&size=100', source: 'one-api' },
+  ]
+
+  const tried = []
+  // 401 比 404 重要得多：404 只说明「这个路径没有」，401 说明「令牌本身不行」。
+  // 之前直接抛最后一个错误，导致令牌过期的站显示成「接口不存在」，指错了方向。
+  let authError = null
+  let shapeError = null
+  let firstError = null
+
+  for (const attempt of attempts) {
+    for (const origin of origins) {
+      const where = `${origin}${attempt.path}`
+      try {
+        const payload = await requestJson(where, { apiKey: adminToken, timeoutMs })
+        const raw = pickTokenArray(payload)
+        if (raw.length === 0) {
+          shapeError = `接口有响应但没认出列表结构：${JSON.stringify(payload).slice(0, 120)}`
+          tried.push(`${where} 200（结构不认识）`)
+          continue
+        }
+        return { items: raw.map(normalizeToken), raw: payload, source: attempt.source }
+      } catch (error) {
+        const message = error.message || String(error)
+        tried.push(`${where} ${message}`)
+        if (/HTTP 40[13]/.test(message)) authError = message
+        else if (!firstError) firstError = message
+      }
+    }
+  }
+
+  if (authError) {
+    throw new Error(
+      '站点令牌已失效或无权限（401/403）。在站点卡片上点「令牌」，从浏览器重新复制一个再试。',
+    )
+  }
+  if (shapeError) throw new Error(shapeError)
+  throw new Error(
+    `这个站没有暴露「令牌列表」接口，读不到每把 Key 属于哪个分组。改用「导入倍率」手动选即可。已试过：${tried.join('；')}`,
+  )
+}
+
+/** 把两种结构统一成 { name, key, group, rate } */
+function normalizeToken(token) {
+  const g = token?.group
+  const group = typeof g === 'string' ? g : String(g?.name || '')
+  const rate = typeof g === 'object' && g ? Number(g.rate_multiplier) : NaN
+  return {
+    name: String(token?.name || ''),
+    key: String(token?.key || ''),
+    group,
+    rate: Number.isFinite(rate) ? rate : null,
+  }
+}
+
+function pickTokenArray(payload) {
+  const candidates = [
+    payload?.data?.items,
+    payload?.data,
+    payload?.items,
+    payload?.tokens,
+    Array.isArray(payload) ? payload : null,
+  ]
+  for (const c of candidates) {
+    if (Array.isArray(c)) return c
+  }
+  return []
+}
+
+/**
+ * 把「我们存的 sk-xxx」和「站点令牌列表里的 key」对上。
+ *
+ * 站点返回的 key 通常不带 sk- 前缀，所以两边都剥掉前缀再比；
+ * 完全比不中时退一步用尾号，但只在尾号唯一时才认——尾号撞车比认错强。
+ */
+export function matchTokenBySecret(items, secret) {
+  const bare = String(secret || '').replace(/^sk-/i, '').trim()
+  if (!bare) return null
+
+  const exact = items.find((t) => String(t.key || '').replace(/^sk-/i, '').trim() === bare)
+  if (exact) return exact
+
+  const tail = bare.slice(-6)
+  if (tail.length < 6) return null
+  const byTail = items.filter((t) => String(t.key || '').replace(/^sk-/i, '').endsWith(tail))
+  return byTail.length === 1 ? byTail[0] : null
+}
+
+/** 从一堆候选里取第一个可用的文本 / 数字，全空返回 null。 */
+function pickText(...values) {
+  for (const value of values) {
+    if (typeof value === 'string' && value.trim()) return value.trim()
+    if (typeof value === 'number' && Number.isFinite(value)) return value
+  }
+  return null
+}
+
+function pickNumber(...values) {
+  for (const value of values) {
+    const num = typeof value === 'number' ? value : Number.parseFloat(String(value ?? ''))
+    if (Number.isFinite(num)) return num
+  }
+  return null
+}
+
+/**
+ * 读站点自述信息：名称、版本、计费单位、客服/充值链接、计价币种。
+ *
+ * 这些字段站点本来就在 /api/status 里公开（`detectProviderKind` 早就打到了这个接口，
+ * 但只取 kind/evidence，其余全丢），用户建完站还得自己抄一遍站名和版本。
+ * 全字段尽力而为，取不到就是 null——信息采集不阻断主流程，也不抛错。
+ *
+ * @returns {Promise<{siteName:string|null, version:string|null, quotaPerUnit:number|null,
+ *   chatLink:string|null, topUpLink:string|null, displayInCurrency:string|null,
+ *   startTime:number|null, kind:string, evidence:string, raw:object|null}>}
+ */
+export async function fetchSiteIdentity({ baseUrl, adminToken = '', timeoutMs = TIMEOUTS.detectKind } = {}) {
+  const identity = {
+    siteName: null,
+    version: null,
+    quotaPerUnit: null,
+    chatLink: null,
+    topUpLink: null,
+    displayInCurrency: null,
+    startTime: null,
+    kind: 'unknown',
+    evidence: '',
+    raw: null,
+  }
+  for (const origin of originCandidates(baseUrl)) {
+    try {
+      const payload = await requestJson(`${origin}/api/status`, { timeoutMs, apiKey: adminToken })
+      const data = payload?.data ?? payload
+      if (!data || typeof data !== 'object') continue
+      identity.siteName = pickText(data.system_name, data.site_name, data.name)
+      identity.version = pickText(data.version)
+      identity.quotaPerUnit = pickNumber(data.quota_per_unit)
+      identity.chatLink = pickText(data.chat_link)
+      identity.topUpLink = pickText(data.top_up_link, data.topup_link)
+      identity.displayInCurrency = pickText(data.display_in_currency)
+      identity.startTime = pickNumber(data.start_time)
+      identity.kind = identity.version ? 'new-api' : 'one-api'
+      identity.evidence = `/api/status${identity.version ? ` v${identity.version}` : ''}`
+      identity.raw = data
+      return identity
+    } catch {
+      /* 下一个 origin */
+    }
+  }
+  // Sub2API：公共设置里同样有站名/币种/计费单位
+  for (const origin of originCandidates(baseUrl)) {
+    try {
+      const payload = await requestJson(`${origin}/api/v1/settings/public`, {
+        timeoutMs,
+        apiKey: adminToken,
+      })
+      const data = payload?.data ?? payload
+      if (!data || typeof data !== 'object') continue
+      identity.siteName = pickText(data.site_name, data.siteName, data.name, data.title)
+      identity.version = pickText(data.version)
+      identity.quotaPerUnit = pickNumber(data.quota_per_unit, data.quotaPerUnit)
+      identity.chatLink = pickText(data.chat_link, data.support_url, data.supportUrl)
+      identity.displayInCurrency = pickText(data.currency, data.display_in_currency)
+      identity.kind = 'sub2api'
+      identity.evidence = '/api/v1/settings/public'
+      identity.raw = data
+      return identity
+    } catch {
+      /* 下一个 origin */
+    }
+  }
+  return identity
+}
+
+/**
+ * 读站点价目表（`/api/pricing`）。这是 one-api / new-api 唯一公开计价公式的地方：
+ * `model_ratio` + `completion_ratio` 决定模型单价、`group_ratio` 决定分组倍率。
+ *
+ * `channels`（要登录）与 `广场` 覆盖不到的分组，只能从这里拿——以前完全不读这个
+ * 接口，所以 one-api 站只能让用户手填倍率。
+ *
+ * 注意：这里只「存档」，不改价格口径。单价仍走 channels/plaza（它们已是每 Mtok 定价），
+ * 这份表的意义是「站点自己怎么算的」+ 补齐缺失的分组倍率。
+ *
+ * @returns {Promise<{ok:boolean, groups:Array<{name,rate}>, models:Array<{name,ratio}>,
+ *   prices:Array<{name,price}>, completionRatio:number|null, source:string|null, raw:object|null}>}
+ */
+export async function fetchRatioTable({ baseUrl, adminToken = '', timeoutMs = TIMEOUTS.detectKind } = {}) {
+  const empty = {
+    ok: false,
+    groups: [],
+    models: [],
+    prices: [],
+    completionRatio: null,
+    source: null,
+    raw: null,
+  }
+  for (const origin of originCandidates(baseUrl)) {
+    try {
+      const payload = await requestJson(`${origin}/api/pricing`, { timeoutMs, apiKey: adminToken })
+      const data = payload?.data ?? payload
+      if (!data || typeof data !== 'object') continue
+      const groupRatio = data.group_ratio || data.groupRatio || {}
+      const modelRatio = data.model_ratio || data.modelRatio || {}
+      const modelPrice = data.model_price || data.modelPrice || {}
+      const groups = Object.entries(groupRatio)
+        .map(([name, rate]) => ({ name: String(name), rate: pickNumber(rate) }))
+        .filter((g) => g.name && g.rate !== null)
+      const models = Object.entries(modelRatio)
+        .map(([name, ratio]) => ({ name: String(name), ratio: pickNumber(ratio) }))
+        .filter((m) => m.name)
+      const prices = Object.entries(modelPrice)
+        .map(([name, price]) => ({ name: String(name), price: pickNumber(price) }))
+        .filter((m) => m.name)
+      if (groups.length === 0 && models.length === 0 && prices.length === 0) continue
+      return {
+        ok: true,
+        groups,
+        models,
+        prices,
+        completionRatio: pickNumber(data.completion_ratio, data.completionRatio),
+        source: 'pricing',
+        raw: data,
+      }
+    } catch {
+      /* 下一个 origin */
+    }
+  }
+  // Sub2API 没有 /api/pricing：分组倍率挂在 groups/available 的 rate_multiplier 上
+  for (const origin of originCandidates(baseUrl)) {
+    try {
+      const payload = await requestJson(`${origin}/api/v1/groups/available`, {
+        timeoutMs,
+        apiKey: adminToken,
+      })
+      const list = Array.isArray(payload) ? payload : payload?.data || payload?.groups || []
+      const groups = (Array.isArray(list) ? list : [])
+        .map((g) => ({
+          name: String(g?.name || g?.group || g?.id || ''),
+          rate: pickNumber(g?.rate_multiplier, g?.rateMultiplier, g?.rate),
+        }))
+        .filter((g) => g.name && g.rate !== null)
+      if (groups.length > 0) return { ...empty, ok: true, groups, source: 'sub2api' }
+    } catch {
+      /* 下一个 origin */
+    }
+  }
+  return empty
+}
+
+/**
+ * 统一的价格来源：优先「可用渠道」，回落「模型广场」。
+ *
+ * 两条路的差异：
+ *   channels —— 要登录令牌，但数据全（分组倍率 + 模型原价），不要求站开广场
+ *   plaza    —— 不要令牌，但要求站主动开启模型广场
+ *
+ * 调用方拿到的结构是统一的，不用关心走了哪条。
+ *
+ * @returns {Promise<{groups:Array<{name,rate}>, models:Array, byGroup:Array, source:string}>}
+ */
+export async function fetchProviderPricing({ baseUrl, adminToken }) {
+  let channelError = null
+
+  // channels 对所有系别都试（混合站可能同时有 status 公告与 channels 倍率）；
+  // 系别分支只保留在 tryBalance / 公告上——那里省的是 10 秒级的超时等待
+  if (adminToken) {
+    try {
+      const result = await fetchAvailableChannels({ baseUrl, adminToken })
+      if (result.groups.length > 0 || result.models.length > 0) {
+        return { groups: result.groups, models: result.models, byGroup: [], source: 'channels' }
+      }
+    } catch (error) {
+      channelError = error
+    }
+  }
+
+  try {
+    const plazaGroups = await fetchModelPlaza({ baseUrl })
+    const { byModel, groupList, allEntries } = flattenPlaza(plazaGroups)
+    const toModel = (m) => ({
+      name: m.name,
+      // 和 channels 保持同一语义：这里给「原价」（未乘倍率），倍率由调用方按分组套。
+      // 按次/按张计费的模型没有 token 单价，别硬塞一个数字进去
+      inPrice: m.billingMode === 'token' ? m.baseIn : null,
+      outPrice: m.billingMode === 'token' ? m.baseOut : null,
+      // 缓存读价（元/百万 token 原价，未乘倍率）：命中缓存的部分按它计费，
+      // 通常是输入价的 1/10。不传下去的话花费会按输入全价算，虚高很多
+      cacheReadPrice: m.billingMode === 'token' ? (m.baseCacheRead ?? null) : null,
+      cacheWritePrice: m.billingMode === 'token' ? (m.baseCacheWrite ?? null) : null,
+      billingMode: m.billingMode || 'token',
+      // 按次单价（元/次，已按站点算法乘过倍率）；token 计费时为 null
+      callPrice: m.callPrice ?? null,
+      // 币种不在这里给：广场/channels 的报价没有币种字段，价目表口径由站点声明
+      // （core/currency.js 的 priceCurrency），落价时由 inventory 统一写入
+      group: m.groupName || null,
+    })
+    return {
+      groups: groupList.map((g) => ({ name: g.name, rate: g.rateMultiplier })),
+      // models：每个模型一条（同模型跨分组时取「最多分组采用」的那个价）
+      models: [...byModel.values()].map(toModel),
+      // byGroup：每个 (分组, 模型) 一条——分组已知时用它，价格更准
+      byGroup: allEntries.map(toModel),
+      source: 'plaza',
+    }
+  } catch (error) {
+    if (channelError) {
+      // 令牌失效（401/403，Sub2API 的 TOKEN_EXPIRED 属于这类）是最常见的失败原因，
+      // 给出可执行的指引而不是把两个技术错误串在一起——用户该知道下一步去哪
+      const authFailed = /HTTP (401|403)/.test(String(channelError.message || ''))
+      if (authFailed) {
+        throw new Error(
+          `站点令牌已失效（${channelError.message}）。到站点卡片点「令牌」重新填写并保存，然后再导入；` +
+            `模型广场也未开启（${error.message}）。`,
+        )
+      }
+      throw new Error(
+        `可用渠道读取失败（${channelError.message}），模型广场也不可用（${error.message}）`,
+      )
+    }
+    throw new Error('该站没有开启模型广场。填一个「令牌」就能读「可用渠道」，那里数据更全。')
+  }
+}
+
+// ------------------------------------------------------------------ 登录态
+//
+// 站点账号密码登录，拿到「与手动令牌同级的鉴权凭据」写回 adminToken——
+// 余额/公告/用量核对/分组识别全部现有逻辑零改动复用。协议按系别分支：
+//   sub2api            POST /api/v1/auth/login {email, password}
+//                      → data.{access_token, refresh_token, expires_in}（Bearer）
+//   one-api / new-api  POST /api/user/login {username, password}
+//                      → data.{token, id}（new-api 请求还要带 New-Api-User: <id> 头）
+// 两种协议的产物统一为 { token, refreshToken }——编排层（inventory）
+// 负责写回 adminToken / refreshTokenEnc 与失效重试。
+//
+// 红线：站点开启验证码（Turnstile/腾讯/2FA）时明确报错，不做打码绕过。
+
+const LOGIN_HINTS = /captcha|turnstile|验证码|2fa|totp/i
+
+/**
+ * 令牌到期时间：只展示站方声明的有效期，没声明就是 null（不假装永久有效）。
+ * sub2api 给 expires_in（秒），new-api 新版给 access_expires_at（秒或毫秒时间戳）。
+ */
+export function tokenExpiresAt(data, now = Date.now()) {
+  const absolute = data?.access_expires_at ?? data?.expires_at
+  if (absolute != null && absolute !== '') {
+    const n = Number(absolute)
+    const ms = Number.isFinite(n) ? (n < 1e12 ? n * 1000 : n) : Date.parse(absolute)
+    if (Number.isFinite(ms) && ms > 0 && ms <= 8.64e15) return new Date(ms).toISOString()
+  }
+  const seconds = Number(data?.expires_in)
+  if (Number.isFinite(seconds) && seconds > 0 && now + seconds * 1000 <= 8.64e15) {
+    return new Date(now + seconds * 1000).toISOString()
+  }
+  return null
+}
+
+/**
+ * Sub2API 的旋转式刷新令牌接口。刷新成功后旧的 refresh_token 立即作废，
+ * 所以同一站的并发续期必须串行（inventory 里用 renewals Map 保证）。
+ *
+ * 失败时把 HTTP 状态留在 error.status 上：编排层靠它区分「刷新凭据真的失效」
+ * （400/401/403/404/405，可以提示重新导入）与「站点暂时抽风」（超时/5xx，不该逼迫用户重登）。
+ */
+export async function refreshProviderToken({ baseUrl, refreshToken, timeoutMs = TIMEOUTS.login }) {
+  if (!refreshToken) throw new Error('没有可用的刷新令牌')
+  const origin = originOf(baseUrl, { stripApiPrefix: true }) || originOf(baseUrl)
+  const payload = await requestJson(`${origin}/api/v1/auth/refresh`, {
+    method: 'POST',
+    timeoutMs,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ refresh_token: refreshToken }),
+  })
+  const d = payload?.data ?? payload
+  if (!d?.access_token) throw new Error('站点刷新响应里没有 access_token，请重新登录并导入登录响应')
+  return {
+    token: d.access_token,
+    refreshToken: d.refresh_token || null,
+    expiresAt: tokenExpiresAt(d),
+    kind: 'sub2api',
+  }
+}
+
+/**
+ * 用「有没有权限读自己的账号信息」来验证一枚导入的令牌，顺便拿到 userId 与站系别。
+ * 这一步是会话导入的关键：用户粘贴的东西可能过期、可能粘错，必须先打一次真接口。
+ */
+export async function fetchSessionProfile({ baseUrl, token, userId, kind, timeoutMs = TIMEOUTS.balance }) {
+  const origin = originOf(baseUrl, { stripApiPrefix: true }) || originOf(baseUrl)
+  const attempts =
+    kind === 'sub2api'
+      ? [{ kind: 'sub2api', path: '/api/v1/user/profile' }]
+      : kind === 'one-api' || kind === 'new-api'
+        ? [{ kind, path: '/api/user/self' }]
+        : [{ kind: 'sub2api', path: '/api/v1/user/profile' }, { kind: 'new-api', path: '/api/user/self' }]
+  const errors = []
+  for (const attempt of attempts) {
+    try {
+      const payload = await requestJson(`${origin}${attempt.path}`, { apiKey: token, userId, timeoutMs })
+      if (payload && payload.success === false) throw new Error(payload.message || '被站点拒绝')
+      const d = payload?.data ?? payload
+      const uid = d?.id ?? d?.user_id ?? d?.user?.id ?? userId ?? null
+      return { ok: true, kind: attempt.kind, userId: uid === null || uid === undefined ? null : String(uid) }
+    } catch (error) {
+      errors.push(`${attempt.kind}: ${String(error.message || error).slice(0, 100)}`)
+    }
+  }
+  throw new Error(`这枚令牌没有权限（${errors.join('；')}）。多半已经过期，请重新登录后导入新的登录响应。`)
+}
+
+/**
+ * 账号密码登录。kind 已知走对应端点，unknown 按 sub2api → one-api 顺序都试。
+ * @returns {Promise<{token:string, refreshToken:string|null, kind:string}>}
+ */
+export async function loginProvider({ baseUrl, kind, user, password, timeoutMs = TIMEOUTS.login }) {
+  const name = String(user || '').trim()
+  if (!name || !password) throw new Error('账号和密码都不能为空')
+
+  const attempts =
+    kind === 'sub2api'
+      ? ['sub2api']
+      : kind === 'one-api' || kind === 'new-api'
+        ? ['one-api']
+        : ['sub2api', 'one-api']
+
+  const errors = []
+  for (const flavor of attempts) {
+    try {
+      if (flavor === 'sub2api') {
+        const origin = originOf(baseUrl, { stripApiPrefix: true }) || originOf(baseUrl)
+        const payload = await requestJson(`${origin}/api/v1/auth/login`, {
+          method: 'POST',
+          timeoutMs,
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email: name, password }),
+        })
+        const d = payload?.data ?? payload
+        const token = d?.access_token || d?.accessToken
+        if (!token) throw new Error(`登录响应里没有 access_token：${JSON.stringify(d).slice(0, 120)}`)
+        return {
+          token,
+          userId: (() => {
+            const raw = d?.user_id ?? d?.user?.id ?? d?.id
+            return raw === null || raw === undefined ? null : String(raw)
+          })(),
+          refreshToken: d?.refresh_token || null,
+          expiresAt: tokenExpiresAt(d),
+          kind: 'sub2api',
+        }
+      }
+      // one-api / new-api：{username, password} → data.token（new-api 用 id 配 New-Api-User 头）
+      const origin = originOf(baseUrl)
+      const payload = await requestJson(`${origin}/api/user/login`, {
+        method: 'POST',
+        timeoutMs,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: name, password }),
+      })
+      if (payload && payload.success === false) {
+        throw new Error(payload.message || '登录被拒绝')
+      }
+      const d = payload?.data ?? payload
+      // new-api ≥ v1.0.0-rc 把字段改名为 access_token（配 access_expires_at），老版才是 token
+      const token = d?.access_token || d?.accessToken || d?.token
+      if (!token) throw new Error(`登录响应里没有 token/access_token：${JSON.stringify(d).slice(0, 120)}`)
+      const uid = d?.id ?? d?.user_id ?? d?.user?.id ?? null
+      return {
+        token,
+        userId: uid === null || uid === undefined ? null : String(uid),
+        refreshToken: null,
+        expiresAt: tokenExpiresAt(d),
+        kind: kind === 'one-api' ? 'one-api' : 'new-api',
+      }
+    } catch (error) {
+      const msg = String(error?.message || error)
+      // 验证码/2FA 是硬边界：站点要求人机验证时立即明确报错，不换端点重试
+      if (LOGIN_HINTS.test(msg)) {
+        const challenge = new Error(
+          `该站登录需要人机验证（${msg.slice(0, 120)}）。请在浏览器里正常登录这个站点，` +
+            '再把登录响应（access_token / refresh_token）导入进来；本工具不做验证码绕过。',
+        )
+        challenge.code = 'BROWSER_LOGIN_REQUIRED'
+        throw challenge
+      }
+      errors.push(`${flavor}: ${msg.slice(0, 120)}`)
+    }
+  }
+  throw new Error(`登录失败（${errors.join('；')}）`)
+}

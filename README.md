@@ -13,7 +13,11 @@ dsh plugin --profile desktop add "github:ZYH1207/dsh-manage-api"
 ```
 
 装好后重启 DSH（或在插件页重载），打开 **设置 → ManageAPI**。
-运行时（ManageAPI 本体）来自 [ZYH1207/ManageAPI](https://github.com/ZYH1207/ManageAPI)，可用 `config.runtimeDir` 指向本机目录，或装 `manage-api` npm 包。
+**不需要另外安装 ManageAPI**：发布包里自带运行时（`runtime/` = `core/ + daemon/`），首次打开会自动起守护进程并在 `~/.manage-api` 建库。
+如果你本机已经有一份 ManageAPI 仓库并想用它（开发期常见），在 `config.runtimeDir` 指过去即可，优先于内嵌。
+
+发布者注意：`npm publish` 前会由 `prepack` 自动跑 `npm run runtime:bundle`（从同级 `../ManageAPI` 拷运行时）。
+只改了插件、不带运行时的话，`node tools/_smoke_standalone.mjs` 会直接失败。
 
 ## 它做什么
 
@@ -128,10 +132,14 @@ npm run check        # 70 项自检（含渲染冒烟）
 
 ## 运行时解析顺序
 
-1. `cordis.patch.yml` 里的 `config.runtimeDir`
-2. npm 依赖 `manage-api`（`createRequire().resolve('manage-api/package.json')`）
-3. 包内 `runtime/`（内嵌形态）
+1. `cordis.patch.yml` 里的 `config.runtimeDir`（显式配置永远第一）
+2. 包内 `runtime/`（内嵌形态，**默认**：发布包里自带，装完即用）
+3. npm 依赖 `manage-api`（用户自己在同一个 profile 里装了才命中）
 4. 同仓开发目录（`dsh-plugin/..`）
+
+内嵌运行时由 `npm run runtime:bundle`（= `prepack`）从 `../ManageAPI` 的 `core/` + `daemon/` 拷来，
+只带运行时、不带 `web/`；版本写在 `runtime/runtime.json`，面板顶栏显示「运行时 x.y.z」。
+内嵌优先于依赖，是为了让运行时的版本和面板本身始终出自同一次发布。
 
 ## 配置项（都在 `cordis.patch.yml` 的 `config` 里）
 
@@ -181,6 +189,7 @@ dsh plugin --profile desktop add "link:D:/AgentWorkPlace/DSH/dsh-manage-api"
 
 ## 变更记录
 
+- **0.29.0** —— 用户：「如果他们只在 dsh 下载这个插件，能用完整的功能吗」。答案是**不能**，而且原因不在运行时本身，在打包：`peerDependencies` 里把 `manage-api` 标成 optional（包管理器不会装），`files` 又不带 `runtime/`，于是 `lib/runtime.js` 的四条候选路径全部落空，新用户装完只看到「daemon 未运行 / 读不到 db.json」的空壳。这次把「下载即用」补齐：① 新增 `scripts/bundle-runtime.mjs`（= `npm run runtime:bundle`，挂在 `prepack`）：从 `../ManageAPI` 只拷 `core/ + daemon/`（**不**拷 `web/`，面板自己渲染）到 `runtime/`，写 `runtime/runtime.json` 记录版本；源目录不可用但已有 `runtime/` 时保留旧产物并退出 0，这样 CI 只 checkout 插件也能打包。② 运行时解析顺序改成 **config → 内嵌 → npm 依赖 → 同仓**：内嵌和面板出自同一次发布，版本口径最稳。③ `health` 新增 `runtime: { dir, source, version, tried }`，面板顶栏多一个「运行时 0.5.0」徽章；缺运行时则变成红色「缺运行时」，title 里列出所有候选路径与补救办法，而不是只让数据区报读不到。④ 站点页空态从「还没有站点 / 先添加一个中转站」升级成三步引导（新增站点 → 密钥 → 完整同步 → 账号登录），并写明「插件自带运行时，不需要另外安装 ManageAPI」。⑤ 新增 `tools/_smoke_standalone.mjs`：按 `files` 把发布内容拷到一个空目录，从那里解析运行时（必须命中 `embedded`）→ 用独立 `MANAGE_API_HOME` 与独立端口真起 daemon → 等 `/api/health` → 断言首跑自己建出 `db.json` → 打 `/api/state`。这一步不碰本机 ManageAPI 仓库、不碰 `node_modules`，是「只装插件也能跑」的硬证据（实测 0.5.0 通过）。自检 **257 项**（新增 5 条：发布包带 runtime、解析顺序、运行时徽章、首次引导、打包脚本边界）。
 - **0.28.4** —— 用户：「修改决策按钮时，颜色变化并不跟手，还有为什么插件端侧重变化之后，网页端也会变化呢，这两个不是应该分离吗」。两件都是真问题，根在同一个地方：面板的「决策侧重」原来直接 `PATCH /api/settings { decisionMode }`——那是 daemon 的**全局路由偏好**，网页端和网关的真实选站都读它，插件一改当然全跟着变；而按钮的 `active` 只认 `state.decisionMode`，得等下一次 `useApi` 轮询（最长 15s）回来才变色，所以点击像没反应。现在：① 档位改成**面板本地**（模块级 `decisionViewMode` + `useState`），点下去立刻变色、不发请求、不写 daemon；② 新增 `decisionCandidatesForPanel()` 本地重排，口径照抄 `core/decision-mode.js#orderKey / compareByMode`（价格档比名义价、性价比档比有效成本、质量档先比质量再比价，可用性永远优先，打平按样本多→offerId），所以本地档位与 daemon 档位相同时顺序和原来完全一致；③ 手动顺序（`decision.manual`，即用户点过置顶/↑↓）时**不**本地重排——那份顺序是用户点出来的，重排等于抹掉它；④ 面板头部与底部提示写明「本页按 X 重排；真实选站仍按 Y」，不再让人以为这里改的是路由偏好。想改真实选站口径就去网页端改一次，面板默认跟随它。自检 252 项（新增 1 条断言：不允许再写 `settings.decisionMode`，且必须有本地重排函数）。
 - **0.28.3** —— 用户：「这块也不一样，插件端的刷新决策按钮可以删掉」。决策页工具条上确实多了一个网页端没有的「刷新决策」（`loadDecisions(true)`）：它和顶栏的「全站刷新」重复，还把同排的搜索框挤成一条窄缝。删掉之后工具条与网页端 `toolbar` 完全同构——左边「决策侧重」+「按对话长度看」两段 `mode-inline`，右边只剩搜索框与「可见 / N 个模型」计数；重新取决策改由顶栏全站刷新触发。`DecisionView` 里的 `loading` 仍被两段开关与错误条使用，`loadDecisions` 也仍被别处调用，没有留死代码。自检 **251 项**仍全绿。
 - **0.28.2** —— 用户又贴了两张对比图：「阈值瓦片有两个¥，自动续期多了好多字，分组没显示倍率，分组名字截取也没做全局」。四项都是真 bug。① **阈值双符号**：`monitorMoney()` 本身已经带 `priceSym()`，卡片又手写了一个 `'¥'`，于是渲染成 `¥¥10.00`——改成只调 `monitorMoney(limit)`，符号只出现一次。② **续期瓦片太长**：那句「会自动续期：快到期时用刷新令牌换新的…」原来渲染成一个可见的 `div`，把瓦片撑成两行；按网页端 `renewalTile` 收成「徽章 + 到期日 + 一个按钮」，说明只进 `k` 的 `title`，错误尾巴截到 16 字，`已过期` 也落在日期位。③ **分组胶囊没倍率**：卡片一直在读 `g.tag`，而 `monitorKeyGroupsOf()` 从来没产出过 `tag` 字段——标签是一段死代码；新增 `monitorGroupChipTag(groupOffers, group)` 一比一照网页端 `groupChipTag`：同组倍率不一致 → 「混合」，没有倍率时按价格形态给「免费 ×0 / 手填价 / 未落价」，有倍率 → `×N` 并按 `ratioToneClass` 上色；供给还没拉回来时退回分组公布倍率。④ **分组名截断没做全局**：壳的 `EXTRA_CSS` 补一条 `!important` 兜底（`.group-name` / `.group-chip .chip-name` / `.gtag` 统一按 `--gn-max` 截，容器只负责给 112 / 180 / 210 / 150px），站点卡胶囊名再写一层内联兜底；网关页分组原来是裸文字、改套 `.group-name`，免费页 `gtag` 补 `title`，决策页分组徽章补 `title`。另把 `monitorSiteCard / monitorBuildViews` 挂进 `__internals`，新增 `tools/_smoke_card.mjs`：拉真实快照渲染站点卡，逐项核对「无双符号 / 无可见续期长句 / 胶囊带倍率标签 / 分组名带截断」。自检 **251 项**全绿（新增 4 条断言）。
