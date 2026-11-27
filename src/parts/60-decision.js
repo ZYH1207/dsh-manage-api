@@ -53,6 +53,103 @@ function decisionPriceText(cny, settings) {
   return fmtMoney(cny)
 }
 
+/** 「为什么排这里」的短标签（照网页端 ORDER_REASON_LABEL）。code 由后端
+ *  router.orderReasonBetween 生成，前端只做映射——两边各写一套判定迟早对不上。 */
+var DECISION_ORDER_REASON_LABEL = {
+  first: '排序键最优',
+  key: '排序键',
+  sticky: '粘住上次',
+  'tie-samples': '打平·证据量',
+  'tie-balance': '打平·余额',
+  'tie-order': '打平·固定次序',
+  gate: '准入',
+  manual: '手动顺序',
+}
+
+/** 当前档真正用来排序的那个值：质量档看质量，价格档看名义价，性价比档看有效成本。 */
+function decisionSortValue(candidate, modeKey) {
+  if (!candidate) return null
+  if (modeKey === 'quality') return candidate.quality === undefined ? null : candidate.quality
+  if (modeKey === 'price') return typeof candidate.priceUsd === 'number' ? candidate.priceUsd : null
+  return typeof candidate.effectiveUsd === 'number' ? candidate.effectiveUsd : null
+}
+
+/** 排序键列（照网页端 sortCell）：主值是当前档的排序键，第二行说明「为什么排在这」——
+ *  第一名标「最低/最高」，与上一名只差排序键时给百分比，其余给原因短标签。
+ *  单独一列比把理由塞进日志好：用户扫一眼就知道第 3 名输在哪一项。 */
+function decisionSortCell(candidate, prev, ctx) {
+  var modeKey = ctx.modeKey || 'value'
+  var main
+  if (modeKey === 'quality') {
+    main = candidate.quality === null || candidate.quality === undefined ? '—' : Number(candidate.quality).toFixed(2)
+  } else if (modeKey === 'price') {
+    main = candidate.price === null || candidate.price === undefined ? '—' : decisionPriceText(candidate.price, ctx.settings)
+  } else {
+    main = candidate.effective === null || candidate.effective === undefined ? '—' : decisionPriceText(candidate.effective, ctx.settings)
+  }
+  var code = candidate.orderReason || null
+  var sub = null
+  if (!prev) {
+    sub = h('div', { className: 'sub', style: { color: 'var(--faint)' } }, modeKey === 'quality' ? '最高' : '最低')
+  } else if (code === 'key' || code === 'sticky') {
+    var cv = decisionSortValue(candidate, modeKey)
+    var pv = decisionSortValue(prev, modeKey)
+    // 质量档「越大越好」，其余两档「越小越好」，差值方向要跟着翻
+    if (cv !== null && pv !== null && Math.min(Math.abs(cv), Math.abs(pv)) > 0) {
+      var cheap = modeKey === 'quality' ? -1 : 1
+      var pct = ((cv - pv) / Math.min(Math.abs(cv), Math.abs(pv))) * 100 * cheap
+      var word = pct >= 0 ? '高出' : '低了'
+      sub = h(
+        'div',
+        {
+          className: 'sub',
+          style: { color: pct >= 0 ? 'var(--faint)' : 'var(--muted)' },
+          title: candidate.orderReasonText || '',
+        },
+        '比上一条' + word + ' ' + Math.abs(pct).toFixed(1) + '%',
+      )
+    }
+  } else if (code && code !== 'first') {
+    sub = h(
+      'div',
+      { className: 'sub', style: { color: 'var(--muted)' }, title: candidate.orderReasonText || '' },
+      DECISION_ORDER_REASON_LABEL[code] || code,
+    )
+  }
+  return h('td', { className: 'num' }, main, sub)
+}
+
+/** 命中率列（照网页端 cacheHitCell）：三种出处必须分开写——实测=经过网关的逐单记账加权；
+ *  探针=合成短前缀连发两次；先验=没测到时按全局先验折算（不当作 0，否则新站会被系统性排到后面）。 */
+function decisionHitCell(candidate) {
+  var hitRate = candidate.cacheHitRate
+  if (typeof hitRate !== 'number') return h('td', { className: 'num', style: { color: 'var(--faint)' } }, '—')
+  var hitTag =
+    candidate.cacheHitSource === 'actual'
+      ? candidate.cacheHitLowConfidence
+        ? '实测·少'
+        : '实测'
+      : candidate.cacheHitSource === 'probe'
+        ? '探针'
+        : candidate.cacheHitSource === 'prior'
+          ? '先验'
+          : ''
+  return h(
+    'td',
+    { className: 'num' },
+    Math.round(hitRate * 100) + '%',
+    h(
+      'div',
+      {
+        className: 'sub',
+        title:
+          '命中率出处：实测=经过网关的逐单记账加权（冷启动单已剔除）；探针=固定长前缀连发两次的合成测试；先验=没测到时按全局先验折算，不当作 0',
+      },
+      hitTag || '—',
+    ),
+  )
+}
+
 /** 真实速度按对话长度分三档（daemon 的 PROMPT_BUCKETS：<60k 短 / 60–180k 中 / ≥180k 长）。
  *  首字不是一个站点常数，而是对话长度的函数：同一家站短对话 5 秒、长对话 9 秒很常见
  *  （实测 50–120k 档 5.3s → 200k 以上 34.9s）。所以「首字」「输出速度」两列只显示当前
@@ -198,7 +295,7 @@ function decisionExperienceTitle(candidate) {
   return text
 }
 
-function decisionRow(candidate, index, decision, ctx) {
+function decisionRow(candidate, index, decision, ctx, prev) {
   var badge = decisionStatus(candidate)
   var isChosen = candidate.offerId === decision.chosenOfferId
   var busy = ctx.busy !== '' && ctx.busy !== decision.modelKey
@@ -342,32 +439,7 @@ function decisionRow(candidate, index, decision, ctx) {
     ),
     pick && pick.tps ? h('div', { className: 'sub' }, decisionSourceLine(pick)) : null,
   )
-  // 缓存命中率：不出新列（不动表头布局），挂在价格格下面。
-  // 三种出处必须分开写：实测=经过网关的逐单记账加权；探针=合成短前缀连发两次；
-  // 先验=没测到时按全局中位折算（不当作 0，否则新站会被系统性排到后面）。
-  var priceSub = null
-  var hitRate = candidate.cacheHitRate
-  if (typeof hitRate === 'number') {
-    var hitTag =
-      candidate.cacheHitSource === 'actual'
-        ? candidate.cacheHitLowConfidence
-          ? '实测·少'
-          : '实测'
-        : candidate.cacheHitSource === 'probe'
-          ? '探针'
-          : candidate.cacheHitSource === 'prior'
-            ? '先验'
-            : ''
-    priceSub = h(
-      'div',
-      {
-        className: 'sub',
-        title:
-          '命中率出处：实测=经过网关的逐单记账加权（冷启动单已剔除）；探针=固定长前缀连发两次的合成测试；先验=没测到时按全局中位折算，不当作 0',
-      },
-      '命中 ' + Math.round(hitRate * 100) + '%' + (hitTag ? ' · ' + hitTag : ''),
-    )
-  }
+  // 命中率已经有独立一列（网页端同款），价格格里不再重复挂。
 
   return h(
     'tr',
@@ -397,36 +469,44 @@ function decisionRow(candidate, index, decision, ctx) {
             '粘住',
           )
         : null,
-      showUpstream ? h('div', { className: 'sub mono' }, candidate.upstreamName) : null,
-    ),
-    h(
-      'td',
-      null,
-      candidate.group
-        ? h(
-            'span',
-            {
-              className: 'badge ' + (typeof pricingGroupChipClass === 'function' ? pricingGroupChipClass(ctx.offers, candidate.providerId, candidate.group) : ''),
-              title: candidate.group,
-            },
-            h('span', { className: 'group-name' }, candidate.group),
-          )
-        : h('span', { style: { color: 'var(--faint)' } }, '默认'),
+      // 分组和上游模型名一起放在站点名下面（同网页端）：分组决定倍率，上游名决定「同一模型
+      // 挂在哪档套餐」，它们都不是独立维度，单独占一列会把表撑得太宽。
+      h(
+        'div',
+        { className: 'sub' },
+        candidate.group
+          ? h(
+              'span',
+              {
+                className:
+                  'badge ' +
+                  (typeof pricingGroupChipClass === 'function'
+                    ? pricingGroupChipClass(ctx.offers, candidate.providerId, candidate.group)
+                    : ''),
+                title: candidate.group,
+                key: 'group',
+              },
+              h('span', { className: 'group-name' }, candidate.group),
+            )
+          : null,
+        showUpstream ? h('span', { className: 'mono', key: 'up' }, candidate.upstreamName) : null,
+      ),
     ),
     ttfsCell,
     tpsCell,
-    h('td', { className: 'num' }, candidate.price === null || candidate.price === undefined ? '—' : decisionPriceText(candidate.price, ctx.settings), priceSub),
+    h(
+      'td',
+      { className: 'num' },
+      candidate.price === null || candidate.price === undefined ? '—' : decisionPriceText(candidate.price, ctx.settings),
+    ),
     h(
       'td',
       { className: 'num' },
       candidate.quality === null || candidate.quality === undefined ? '—' : Number(candidate.quality).toFixed(2),
       qualitySub,
     ),
-    h(
-      'td',
-      { className: 'num' },
-      candidate.effective === null || candidate.effective === undefined ? '—' : decisionPriceText(candidate.effective, ctx.settings),
-    ),
+    decisionSortCell(candidate, prev, ctx),
+    decisionHitCell(candidate),
     h(
       'td',
       null,
@@ -441,7 +521,7 @@ function decisionPanel(decision, ctx) {
   var isCollapsed = Boolean(ctx.collapse[panelKey])
   var candidates = Array.isArray(decision.candidates) ? decision.candidates : []
   var rows = candidates.map(function (candidate, index) {
-    return decisionRow(candidate, index, decision, ctx)
+    return decisionRow(candidate, index, decision, ctx, index > 0 ? candidates[index - 1] : null)
   })
   return h(
     'div',
@@ -470,7 +550,7 @@ function decisionPanel(decision, ctx) {
               type: 'button',
               className: 'ghost tiny',
               disabled: ctx.busy !== '',
-              title: '清掉手动顺序，恢复「有效成本 = 价格 ÷ 质量」自动排序',
+              title: '清掉手动顺序，回到自动排序',
               onClick: function () {
                 ctx.reset(decision, [], '已恢复自动排序')
               },
@@ -500,7 +580,6 @@ function decisionPanel(decision, ctx) {
                 '#',
               ),
               h('th', null, '站点'),
-              h('th', null, '分组'),
               h(
                 'th',
                 { className: 'num', title: 'TTFS：从发出请求到看见第一个字。数字是「当前选中档」的实测值' },
@@ -515,7 +594,18 @@ function decisionPanel(decision, ctx) {
               ),
               h('th', { className: 'num' }, '价格', h('div', { className: 'sub' }, '每百万 token')),
               h('th', { className: 'num' }, '质量', h('div', { className: 'sub' }, '可靠度 × 快慢')),
-              h('th', { className: 'num' }, '有效成本'),
+              h(
+                'th',
+                { className: 'num', title: '当前「决策侧重」档真正用来排序的那个值，第二行说明它为什么排在这里' },
+                '排序键',
+                h('div', { className: 'sub' }, ctx.modeLabel || '性价比'),
+              ),
+              h(
+                'th',
+                { className: 'num', title: '上游前缀缓存的命中率：实测=网关逐单记账，探针=合成测试，先验=按全局水平折算' },
+                '命中率',
+                h('div', { className: 'sub' }, '缓存'),
+              ),
               h('th', null, '状态'),
             ),
           ),
@@ -539,7 +629,7 @@ function DecisionModeSwitch(props) {
   for (var i = 0; i < modes.length; i++) {
     if (modes[i].key === current) { active = modes[i]; break }
   }
-  return h('div', { className: 'mode-inline', style: { marginBottom: '10px' }, title: active && active.desc ? active.desc : '' },
+  return h('div', { className: 'mode-inline', style: props.inline ? null : { marginBottom: '10px' }, title: active && active.desc ? active.desc : '' },
     h('span', { className: 'mode-inline-label' }, '决策侧重'),
     h('div', { className: 'seg' },
       modes.map(function (mode) {
@@ -566,7 +656,7 @@ function DecisionBucketSwitch(props) {
     'div',
     {
       className: 'mode-inline',
-      style: { marginBottom: '10px' },
+      style: props.inline ? null : { marginBottom: '10px' },
       title: '首字随对话变长而变慢：同一家站短对话 5 秒、长对话 9 秒很常见。选一个长度，首字和输出速度两列都只按这一档显示，横向才有可比性',
     },
     h('span', { className: 'mode-inline-label' }, '按对话长度看'),
@@ -614,7 +704,7 @@ function DecisionUntrustedSwitch(props) {
         'span',
         { className: 'switch-text' },
         h('b', null, '放行可疑供给'),
-        h('span', null, '探针判定可疑（指纹不符 / 输出截断 / 用量虚报 / 评分过期）的站，也按有效成本正常参与选站'),
+        h('span', null, '探针判定可疑（指纹不符 / 输出截断 / 用量虚报 / 评分过期）的站，也按当前排序键正常参与选站'),
       ),
     ),
     checked
@@ -628,7 +718,7 @@ function DecisionUntrustedSwitch(props) {
             h(
               'div',
               { className: 'desc' },
-              '它们按「有效成本 = 价格 ÷ 质量」排序——质量差一半，成本就翻倍，只有便宜到足够多才会被选中。快慢由质量里的首字分与速度分折算，不受这个开关影响。如果你更在意输出是否可信，把这个开关关掉。',
+              '它们按当前「决策侧重」排序——质量档下会先比质量；价格档下它们可能排到最前面。快慢由质量里的首字分与速度分折算，不受这个开关影响。如果你更在意输出是否可信，把这个开关关掉。',
             ),
           ),
         )
@@ -858,11 +948,15 @@ function DecisionView(props) {
     )
   }
 
+  // 排序键列要显示「当前这一档」的名字（和网页端一样：表头副标题就是档位名），
+  // 否则用户切到「价格」后看到一列数字却不知是名义价还是有效成本。
+  var modeMeta = modes.filter(function (m) { return m.key === decisionMode })[0] || { label: '性价比' }
+
   var ctx = React.useMemo(
     function () {
-      return { settings: settings, collapse: collapse, toggle: toggle, freeMap: freeMap, offers: offers, busy: busy, move: moveCandidate, reset: saveOrder, pin: pinTop, bucketKey: bucketKey }
+      return { settings: settings, collapse: collapse, toggle: toggle, freeMap: freeMap, offers: offers, busy: busy, move: moveCandidate, reset: saveOrder, pin: pinTop, bucketKey: bucketKey, modeKey: decisionMode, modeLabel: modeMeta.label }
     },
-    [settings, collapse, toggle, freeMap, offers, busy, bucketKey],
+    [settings, collapse, toggle, freeMap, offers, busy, bucketKey, decisionMode, modeMeta.label],
   )
 
   var panels = React.useMemo(
@@ -968,34 +1062,54 @@ function DecisionView(props) {
   return h(
     'section',
     { className: 'view wide' },
+    // 工具条一行两段：左「决策侧重」（只改排序口径）+「按对话长度看」（只改这一页的显示口径），
+    // 右侧搜索与刷新。网页版 0.5 同款排布——两个 seg 都不该各占一整行，那会把表推下一屏。
     h(
       'div',
       { className: 'toolbar' },
-      h('input', {
-        id: 'decision-search',
-        className: 'search',
-        type: 'search',
-        placeholder: '搜索模型名…',
-        value: search,
-        onChange: function (event) {
-          setSearch(event.target.value)
-        },
+      h(DecisionModeSwitch, {
+        modes: modes,
+        current: decisionMode,
+        saving: modeSaving || loading,
+        onPick: pickDecisionMode,
+        inline: true,
       }),
-      h('span', { className: 'hint', style: { margin: 0 } }, visible.length + ' / ' + decisions.length + ' 个模型'),
-      h('span', { className: 'grow' }),
-      h(
-        'button',
-        {
-          type: 'button',
-          className: 'with-icon',
-          disabled: loading,
-          title: '决策候选由 host 从 daemon 全量快照里摘出来，只有几 KB；点了才重新取',
-          onClick: function () {
-            loadDecisions(true)
-          },
+      h(DecisionBucketSwitch, {
+        current: bucketKey,
+        onPick: function (key) {
+          decisionSpeedBucket = key
+          setBucketKey(key)
         },
-        Icon('refresh', { size: 14 }),
-        loading ? '读取中…' : '刷新决策',
+        inline: true,
+      }),
+      h(
+        'div',
+        { className: 'toolbar-right' },
+        h('input', {
+          id: 'decision-search',
+          className: 'search',
+          type: 'search',
+          placeholder: '搜索模型名…',
+          value: search,
+          onChange: function (event) {
+            setSearch(event.target.value)
+          },
+        }),
+        h('span', { className: 'hint', style: { margin: 0 } }, visible.length + ' / ' + decisions.length + ' 个模型'),
+        h(
+          'button',
+          {
+            type: 'button',
+            className: 'with-icon',
+            disabled: loading,
+            title: '决策候选由 host 从 daemon 全量快照里摘出来，只有几 KB；点了才重新取',
+            onClick: function () {
+              loadDecisions(true)
+            },
+          },
+          Icon('refresh', { size: 14 }),
+          loading ? '读取中…' : '刷新决策',
+        ),
       ),
     ),
     loadError
@@ -1012,19 +1126,6 @@ function DecisionView(props) {
           msg.text,
         )
       : null,
-    h(DecisionModeSwitch, {
-      modes: modes,
-      current: decisionMode,
-      saving: modeSaving || loading,
-      onPick: pickDecisionMode,
-    }),
-    h(DecisionBucketSwitch, {
-      current: bucketKey,
-      onPick: function (key) {
-        decisionSpeedBucket = key
-        setBucketKey(key)
-      },
-    }),
     h(DecisionUntrustedSwitch, {
       settings: settings,
       loading: loading,
@@ -1043,7 +1144,8 @@ function DecisionView(props) {
     h(
       'p',
       { className: 'hint' },
-      '默认按「有效成本 = 混合价 ÷ 质量」排序：混合价按输入/输出占比加权，输入价再按实测缓存命中率打折（命中越多越便宜，折扣系数默认 0.9）；质量 = 可靠度 × 快慢。用「置顶」或 ↑↓ 手动调整先后——只在「可用」的站之间有效，不可信的站不会因为你拖它而排到前面。',
+      '按上方「决策侧重」排序（' + modeMeta.label + (modeMeta.desc ? '：' + modeMeta.desc : '') +
+        '），用「置顶」或 ↑↓ 手动调整「可用」那几条的先后——不可信的站不会因为你拖它而排到前面，排序偏好也改不了准入。',
     ),
     h('p', { className: 'hint' }, '第一行是「置顶」：固定当前排头并进入手动顺序，再点一次回到自动；其余行用 ↑↓ 上下挪。'),
     h(

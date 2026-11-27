@@ -1654,7 +1654,78 @@ function monitorAutoScroll(event) {
 // ── 站点弹窗（照网页版 #prov-modal：卡片只留摘要，细活都进这个弹窗）────
 var MONITOR_MODAL_TITLES = {
   keys: '密钥', rates: '分组倍率', usage: '用量核对',
-  settings: '编辑', login: '账号登录', pick: '应用分组',
+  settings: '编辑', login: '账号登录', pick: '应用分组', sync: '同步详情',
+}
+
+/** 上一次「完整同步」的回执（网页端 syncReports 同款，只在内存里活到下次同步/刷新页面）。
+ *  同步是六阶段长跑，用户想知道「到底读到了什么、哪一阶段没读到」，只给一句 toast 不够。 */
+var MONITOR_SYNC_REPORTS = {}
+
+function monitorSyncReportSet(providerId, report) {
+  if (!providerId || !report) return
+  MONITOR_SYNC_REPORTS[String(providerId)] = report
+}
+
+function monitorSyncReportOf(providerId) {
+  return MONITOR_SYNC_REPORTS[String(providerId)] || null
+}
+
+/** 同步详情窗格（照网页版 renderSyncReport）：有回执就逐阶段列，没有回执就退回
+ *  站点自述那几项（至少告诉用户上次同步是什么时候、站点叫什么）。 */
+function MonitorSyncPane(props) {
+  var view = props.view
+  var p = view.provider
+  var report = monitorSyncReportOf(p.id)
+  var rows = []
+  function row(label, value, tone) {
+    rows.push(h('div', { key: 'r' + rows.length, className: 'keyrow', style: { border: 'none', padding: '2px 0', gap: '8px' } },
+      h('span', { style: { color: 'var(--muted)', fontSize: '12px', minWidth: '88px' } }, label),
+      h('span', { style: tone ? { color: tone } : null }, value)))
+  }
+  if (report) {
+    var identity = report.identity
+    if (identity) {
+      row('站点', (identity.siteName || '未命名') + (identity.version ? ' · v' + String(identity.version) : '') + (identity.kind ? ' · ' + identity.kind : ''))
+    }
+    if (report.pricing) {
+      row('价目表', (report.pricing.source || '—') + ' · ' + report.pricing.groups + ' 个分组 · ' + report.pricing.models + ' 条模型倍率')
+    }
+    if (report.keys) {
+      row('令牌', report.keys.existing + ' 把已存在 · 对上 ' + report.keys.matched + ' 把' +
+        (report.keys.imported ? ' · 新导入 ' + report.keys.imported + ' 把' : ''))
+      if (report.keys.importedKeys && report.keys.importedKeys.length) {
+        row('新导入', report.keys.importedKeys.map(function (k) {
+          return 'sk-••••' + (k.tail || '????') + (k.name ? '（' + k.name + '）' : '')
+        }).join('、'))
+      }
+    }
+    if (report.models) {
+      row('模型', '拉到 ' + report.models.fetched + ' 个 · 新增 ' + report.models.added +
+        (report.models.pruned ? ' · 下架 ' + report.models.pruned : ''))
+    }
+    if (report.changes) {
+      row('价格', report.changes.offersPriced + ' 条已按分组落价' +
+        (report.changes.offersUnpriced ? ' · ' + report.changes.offersUnpriced + ' 条缺基准价，需要手填' : '') +
+        ' · 认出 ' + report.changes.groups + ' 个分组')
+    }
+    if (report.balance) {
+      row('余额', report.balance.ok
+        ? report.balance.remaining + ' ' + (report.balance.currency || '') + (report.balance.via ? '（' + report.balance.via + '）' : '')
+        : '读不到：' + (report.balance.reason || ''), report.balance.ok ? null : 'var(--muted)')
+    }
+    if (report.notes && report.notes.length) row('提示', report.notes.join('；'))
+    if (report.errors && report.errors.length) row('没读到的', report.errors.join('；'), 'var(--warn)')
+    if (typeof report.elapsedMs === 'number') row('用时', (report.elapsedMs / 1000).toFixed(1) + ' 秒')
+  } else {
+    if (p.siteName || p.siteVersion) {
+      row('站点', (p.siteName || '未命名') + (p.siteVersion ? ' · v' + String(p.siteVersion) : ''))
+    }
+    if (p.kind) row('系别', p.kind)
+    row('上次同步', p.quotaUpdatedAt ? monitorAgo(p.quotaUpdatedAt) : '还没同步过')
+    rows.push(h('p', { key: 'tip', className: 'hint' },
+      '还没有调用过「完整同步」：点卡片上的「完整同步」跑一次，这里会逐阶段写清读到了什么、哪一阶段没读到。'))
+  }
+  return h('div', { className: 'keylist' }, rows)
 }
 
 function MonitorSiteModal(props) {
@@ -1685,6 +1756,7 @@ function MonitorSiteModal(props) {
   else if (pane === 'settings') body = h(MonitorSiteForm, { view: view, ctx: ctx })
   else if (pane === 'login') body = h(MonitorLoginForm, { providerId: p.id, name: p.name || p.id, ctx: ctx })
   else if (pane === 'pick') body = h(MonitorGroupPickPane, { providerId: p.id, name: p.name || p.id, ctx: ctx, credentialId: props.credentialId || '' })
+  else if (pane === 'sync') body = h(MonitorSyncPane, { view: view, ctx: ctx })
 
   return h('div', { className: 'modal', 'data-pane': pane, role: 'dialog', 'aria-modal': 'true', 'aria-label': title },
     h('div', { className: 'modal-backdrop', onClick: function () { ctx.closeModal() } }),
@@ -2263,7 +2335,10 @@ function monitorSiteCard(view, ctx) {
       h('div', null, h('div', { className: 'k' }, '余额'), h('b', { title: balanceTitle }, view.cny === null ? '—' : monitorMoney(view.cny))),
       h('div', null, h('div', { className: 'k' }, '已定价'), h('b', null, view.priced, h('span', { className: 'of' }, '/ ' + view.total))),
       h('div', null, h('div', { className: 'k' }, 'Key'), h('b', null, view.credentials.length, h('span', { className: 'of' }, '把')))),
-    h('div', { className: 'prov-tiles prov-tiles--2' },
+    // 三格一行（网页端同款）：阈值·状态 / 充值汇率 / 自动续期。
+    // 手填令牌在 0.5 已下线：登录态统一走「账号登录 / 导入登录态」，由刷新令牌自动续期，
+    // 所以第三格只留「自动续期」瓦片：状态徽章 + 续期说明 + 一个动作。
+    h('div', { className: 'prov-tiles prov-tiles--3' },
       h('div', null, h('div', { className: 'k' }, '阈值 · 状态'),
         h('b', null,
           limit !== null && limit > 0 ? h('span', { className: 'hint', style: { margin: '0 4px 0 0' } }, '¥' + monitorMoney(limit) + ' · ') : null,
@@ -2288,10 +2363,7 @@ function monitorSiteCard(view, ctx) {
           })
         },
       })),
-      // 手填令牌在 0.5 已下线（网页版同口径）：登录态统一走「账号登录 / 导入登录态」，
-      // 由刷新令牌自动续期。这一行只留「自动续期」瓦片：状态徽章 + 续期说明 + 一个动作。
-      h('div', { className: 'prov-renew', style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', marginTop: '4px' } },
-        monitorRenewalTile(p, ctx))),
+      h('div', null, monitorRenewalTile(p, ctx))),
     keyGroups.length ? h('div', { className: 'prov-groups' },
       // 「N 个分组」右边给一个独立的收起/展开小按钮（网页版把「收起/还有 N 个」做成第 7 个胶囊，
       // 用户要的是标题旁的独立按钮，不再挤在胶囊流里）。
@@ -2323,19 +2395,23 @@ function monitorSiteCard(view, ctx) {
         expanded && moreGroups > 0 ? h('span', { className: 'group-chip group-more', style: { cursor: 'default' } }, '还有 ' + moreGroups + ' 个') : null)) : null,
     h('div', { className: 'prov-actions' },
       act('login', monitorLoginIcon(14), '账号登录', '用站点后台账号密码登录，自动获取令牌并识别系别', function () { ctx.openModal(id, 'login') }, modalPane === 'login'),
-      act('pick', Icon('layers', { size: 14 }), '应用分组', '选你实际买的分组，倍率立刻落到这把 Key 的模型上', function () { ctx.openModal(id, 'pick') }, modalPane === 'pick'),
-      // 「整理分组」在 0.5 下线（网页版同口径：改成在分组倍率窗格里点「重新读取」）。
+      // 「应用分组」「查余额」「整理分组」在 0.5 都并进上面两个动作（网页端同款口径）：
+      // 完整同步会把分组倍率落好、余额读回来，分组倍率窗格里也能「重新读取」。
       // 一键同步 = daemon 0.4 的完整同步六阶段（站点自述/价目表/令牌/模型/落价/余额）。
       // 没有后台令牌的站会跳过令牌阶段，其余照跑——它本来就拿不到那块数据。超时给足 120s：
       // 六阶段里要连站点拉 channels/广场，比只拉模型列表慢一个量级。
       act('sync', Icon('refresh', { size: 14 }), '完整同步', '站点自述、价目表、令牌、模型、落价口径、余额一次跑完（比只拉模型列表全得多）', function () {
         ctx.run('sync:' + id, '已完整同步「' + name + '」', function () {
-          return writeOp('POST', '/api/providers/' + encodeURIComponent(id) + '/full-sync', {})
+          return writeOp('POST', '/api/providers/' + encodeURIComponent(id) + '/full-sync', {}).then(function (res) {
+            // 同步回执留着给「同步详情」看：这一次到底读到了什么、哪一阶段没读到。
+            if (res && res.ok && res.summary && res.summary.fullSync) monitorSyncReportSet(id, res.summary.fullSync)
+            return res
+          })
         })
       }),
+      act('syncPane', Icon('layers', { size: 14 }), '同步详情', '上一次完整同步读到了什么：站点自述、价目表、令牌、模型、落价、余额', function () { ctx.openModal(id, 'sync') }, modalPane === 'sync'),
       act('keys', Icon('key', { size: 14 }), '密钥', '查看这个站的 Key', function () { ctx.openModal(id, 'keys') }, modalPane === 'keys'),
       act('rates', Icon('columns', { size: 14 }), '分组倍率', '站点公布的分组与倍率', function () { ctx.openModal(id, 'rates') }, modalPane === 'rates'),
-      actPost('balance', Icon('wallet', { size: 14 }), '查余额', '重新读一次站点余额', '/balance', '已刷新「' + name + '」的余额'),
       act('usage', Icon('receipt', { size: 14 }), '用量核对', '核对站点侧用量与实际消耗', function () { ctx.openModal(id, 'usage') }, modalPane === 'usage'),
       h('button', {
         key: 'export', type: 'button', disabled: true,
@@ -3040,9 +3116,9 @@ function MonitorView(props) {
   }
 
   var syncPanel = h('div', { className: 'sync-panel' },
-    syncNumber('interval', '间隔', '同步间隔（分钟）'),
-    syncNumber('warn', '阈值', '告警阈值（美元）'),
-    syncNumber('price', '汇率', '默认充值汇率：1 个站点货币单位值多少人民币'),
+    syncNumber('interval', '同步间隔（分钟）', '同步间隔（分钟），0 = 关闭'),
+    syncNumber('warn', '告警阈值（$）', '余额告警阈值（美元），0 = 不告警'),
+    syncNumber('price', '默认充值汇率', '默认充值汇率（所有站口径一致时只填一次）：充 1 元到账 1 美元填 1；充 ¥100 到账 $120 填 0.83。留空 = 按市场汇率'),
     h('button', { type: 'button', className: 'primary tiny', disabled: busy === 'settings', onClick: saveSettings }, '保存'))
 
   var documentModal = modal ? monitorViewOf(views, modal.id) : null

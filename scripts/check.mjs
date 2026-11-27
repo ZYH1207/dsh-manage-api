@@ -1773,16 +1773,17 @@ try {
 
   // 令牌不再是单独一格（用户：令牌组件没存在的必要）：0.5 起手填令牌入口下线，
   // 卡片上只剩 monitorRenewalTile（自动续期徽章 + 到期 + 立即续期/账号登录），tokenNode 不再存在。
+  // 网页端 0.5 起续期瓦片并进第三格 tiles（.prov-tiles--3），不再单独占一行 .prov-renew。
   // 拖动手柄仍然要带名次（1/2/3…）。
   const bundleSrc = await readFile(join(root, 'lib/client.js'), 'utf8')
   const tokenTileOk =
-    /h\('div', \{ className: 'prov-renew'[\s\S]{0,400}?monitorRenewalTile\(p, ctx\)/.test(monitorSrc) &&
+    /className: 'prov-tiles prov-tiles--3'[\s\S]{0,1600}?monitorRenewalTile\(p, ctx\)/.test(monitorSrc) &&
     !/tokenNode/.test(monitorSrc) &&
+    !/className: 'prov-renew'/.test(monitorSrc) &&
     /rank: index \+ 1/.test(monitorSrc) &&
-    /className: 'prov-tiles prov-tiles--2'/.test(monitorSrc) &&
-    !/className: 'prov-tiles prov-tiles--3'/.test(monitorSrc)
-  if (tokenTileOk) ok('续期瓦片独占续期行（未登录/已过期/自动/不续期 + 到期 + 立即续期），手柄带名次')
-  else fail('续期行', 'prov-renew 里不是 monitorRenewalTile、还残留 tokenNode、三格 tiles 没收敛成两格，或手柄缺名次')
+    !/className: 'prov-tiles prov-tiles--2'/.test(monitorSrc)
+  if (tokenTileOk) ok('续期瓦片并进第三格 tiles（未登录/已过期/自动/不续期 + 到期 + 立即续期），手柄带名次')
+  else fail('续期行', 'tiles 不是三格、续期瓦片没并进第三格、还残留 tokenNode/.prov-renew，或手柄缺名次')
 
 } catch (err) {
   fail('站点卡与网页端对齐', String(err && err.message ? err.message : err))
@@ -2231,10 +2232,11 @@ try {
 
   const nameOk =
     /flex:0 1 auto;min-width:4\.2em;max-width:320px/.test(clientSrc6) &&
-    /className: 'prov-tiles prov-tiles--2'/.test(monSrc6) &&
-    !/'prov-tiles prov-tiles--3'/.test(monSrc6)
-  if (nameOk) ok('站点名按内容占位（外链紧贴名字），令牌格并进续期行')
-  else fail('站点名与令牌行', '名字仍撑满整行或令牌格还没并进 .prov-renew')
+    /className: 'prov-tiles prov-tiles--3'/.test(monSrc6) &&
+    !/className: 'prov-tiles prov-tiles--2'/.test(monSrc6) &&
+    !/className: 'prov-renew'/.test(monSrc6)
+  if (nameOk) ok('站点名按内容占位（外链紧贴名字），续期瓦片并进三格 tiles')
+  else fail('站点名与令牌行', '名字仍撑满整行，或续期瓦片还没并进 .prov-tiles--3 / 仍留着 .prov-renew')
 
   const loginOk =
     /点这里导入登录响应/.test(monSrc6) &&

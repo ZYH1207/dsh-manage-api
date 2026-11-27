@@ -1,6 +1,8 @@
 // ── 比价页：移植 web/app.js renderPricing()（1749-1914）───────────────
-// 12 列宽表：站点（左吸附）｜上游模型名｜缓存｜分组｜模式｜输入价｜输出价｜
-// 币种/单位｜倍率｜首字｜综合成本（右吸附）｜价差（右吸附）。
+// 9 列宽表（与网页端 0.5 同一套列）：站点（左吸附）｜上游模型名｜缓存｜分组｜
+// 输入价｜输出价｜倍率｜综合成本（右吸附）｜价差（右吸附）。
+// 「币种/单位」「首字」两列在 0.5 已从网页端撤掉：币种由顶栏全局开关决定（行内再标一次
+// 只会互相矛盾），首字属于决策页的事（那里按对话长度分档）。
 // 价格写入走 PATCH /api/offers/:id（P3.2 起在写代理白名单里）：改价失焦即存，
 // 切「倍率/价格」模式即时生效（daemon 侧切手填价时会自动种入当前算出的价格），
 // 「标为免费」按 web 版同款五字段写入（manual + 0 价 + CNY）。
@@ -227,27 +229,11 @@ function pricingRowElement(row, ctx) {
     // 手填行 = 站点申报单价），要改去「站点」页。与网页版一致。
     h('td', { className: 'num', title: '价格由「站点」页的配置算出，比价页只读' }, row.perCall ? '—' : pricingPriceText(row.inCnyPerMtok, settings)),
     h('td', { className: 'num', title: row.perCall ? '按次计费不区分输入/输出' : '价格由「站点」页的配置算出，比价页只读' }, row.perCall ? '—' : pricingPriceText(row.outCnyPerMtok, settings)),
-    // 行内币种与网页版一致：只读标签，真源是「站点」页卡片的「报价币种」
-    h(
-      'td',
-      null,
-      h(
-        'div',
-        { className: 'unit-cell' },
-        h(
-          'span',
-          { className: 'mono', title: '单价币种由「站点」页的「报价币种」决定，比价页只读' },
-          row.currency === 'CNY' ? 'CNY' : 'USD',
-        ),
-        pricingUnitBadge(row),
-      ),
-    ),
     h(
       'td',
       { className: 'num', title: '倍率来自站点/分组配置，比价页只读；要改请到「站点」页' },
       row.ratio === null || row.ratio === undefined ? '—' : String(row.ratio),
     ),
-    h('td', { className: 'num' }, row.ttftMs ? String(row.ttftMs) + 'ms' : '—'),
     h('td', { className: 'num' }, pricingCostCell(row, settings)),
     h(
       'td',
@@ -312,9 +298,7 @@ function pricingGroupPanel(group, ctx) {
               h('th', null, '分组'),
               h('th', { className: 'num' }, '输入价'),
               h('th', { className: 'num' }, '输出价'),
-              h('th', null, '币种 / 单位'),
               h('th', { className: 'num' }, '倍率'),
-              h('th', { className: 'num' }, '首字'),
               h(
                 'th',
                 { className: 'num' },
