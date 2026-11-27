@@ -2342,8 +2342,17 @@ try {
   else fail('探针详情体验分', '详情里没有体验分行')
 
   const decModeOk = /DecisionModeSwitch/.test(decSrc6) && /决策侧重/.test(decSrc6) && /decisionMode/.test(decSrc6)
-  if (decModeOk) ok('决策页有「决策侧重」三档开关，点击改 settings.decisionMode')
+  if (decModeOk) ok('决策页有「决策侧重」三档开关，档位表读 decisionModes')
   else fail('决策侧重', '缺开关或没读 decisionModes')
+
+  // 面板里的档位必须只重排本页：写 settings.decisionMode 会把网页端和网关一起改掉
+  const decModeLocalOk =
+    /decisionViewMode/.test(decSrc6) &&
+    /function decisionCandidatesForPanel/.test(decSrc6) &&
+    !/'\/api\/settings', \{ decisionMode/.test(decSrc6) &&
+    /只影响这张表/.test(decSrc6)
+  if (decModeLocalOk) ok('决策侧重只重排本页（不写 settings.decisionMode，点了立刻生效）')
+  else fail('决策侧重面板内生效', '又在写 settings.decisionMode，或没本地重排')
 } catch (err) {
   fail('网页版重排对齐', String(err && err.message ? err.message : err))
 }

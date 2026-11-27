@@ -159,6 +159,15 @@ var DECISION_BUCKET_KEYS = ['short', 'mid', 'long']
 // 模块级：切到别的页签再回来还停在刚才那一档
 var decisionSpeedBucket = 'long'
 
+/**
+ * 本面板自己选的「决策侧重」。
+ *
+ * 为什么不写 daemon：这个开关在网页端对应 `settings.decisionMode`，是 daemon 的全局
+ * 路由偏好——插件一改，网页端和网关的真实选站全跟着变。面板里的三档只该回答
+ * 「我想按哪种口径看这张表」，所以它只重排这一页，值为空时跟随 daemon 的档位。
+ */
+var decisionViewMode = ''
+
 function decisionBucketName(key) {
   return DECISION_BUCKET_LABEL[key] || ''
 }
@@ -516,10 +525,57 @@ function decisionRow(candidate, index, decision, ctx, prev) {
   )
 }
 
+/**
+ * 本地面板重排：排序口径照抄 core/decision-mode.js#orderKey / compareByMode，
+ * 只重排「这一页怎么摊开」，不写 daemon、不动真实选站顺序。
+ *
+ * 手动顺序（decision.manual）时整段跳过：那份顺序是用户点出来的（置顶/↑↓），
+ * 重排等于把它抹掉；daemon 也已经按「可路由优先 + 手动序号」排好了。
+ */
+function decisionModeOrderKey(candidate, mode) {
+  var INF = Number.POSITIVE_INFINITY
+  var price = Number.isFinite(candidate && candidate.priceUsd) ? candidate.priceUsd : INF
+  var quality = Number.isFinite(candidate && candidate.quality) ? candidate.quality : null
+  var effective = Number.isFinite(candidate && candidate.effectiveUsd) ? candidate.effectiveUsd : INF
+  if (mode === 'price') return [price]
+  // 没有质量证据（null）排在最差后面：它连「可信」都还没被证明
+  if (mode === 'quality') return [quality === null ? 0 : -quality, price]
+  return [effective]
+}
+
+function decisionCompareMode(a, b, mode) {
+  var ka = decisionModeOrderKey(a, mode)
+  var kb = decisionModeOrderKey(b, mode)
+  var len = Math.max(ka.length, kb.length)
+  for (var i = 0; i < len; i += 1) {
+    var va = ka[i] === undefined ? 0 : ka[i]
+    var vb = kb[i] === undefined ? 0 : kb[i]
+    if (va === vb) continue
+    return va < vb ? -1 : 1
+  }
+  return 0
+}
+
+function decisionCandidatesForPanel(decision, modeKey) {
+  var list = Array.isArray(decision.candidates) ? decision.candidates.slice() : []
+  var mode = modeKey || 'value'
+  if (decision.manual) return list
+  return list.sort(function (a, b) {
+    // 可用性永远优先：本页重排也不能把不可信的站顶上去
+    if (Boolean(a.routable) !== Boolean(b.routable)) return a.routable ? -1 : 1
+    var byMode = decisionCompareMode(a, b, mode)
+    if (byMode !== 0) return byMode
+    var sa = Number.isFinite(a.samples) ? a.samples : 0
+    var sb = Number.isFinite(b.samples) ? b.samples : 0
+    if (sa !== sb) return sb - sa
+    return String(a.offerId).localeCompare(String(b.offerId))
+  })
+}
+
 function decisionPanel(decision, ctx) {
   var panelKey = 'decision:' + decision.modelKey
   var isCollapsed = Boolean(ctx.collapse[panelKey])
-  var candidates = Array.isArray(decision.candidates) ? decision.candidates : []
+  var candidates = decisionCandidatesForPanel(decision, ctx.modeKey)
   var rows = candidates.map(function (candidate, index) {
     return decisionRow(candidate, index, decision, ctx, index > 0 ? candidates[index - 1] : null)
   })
@@ -542,7 +598,12 @@ function decisionPanel(decision, ctx) {
         isCollapsed ? '▸' : '▾',
       ),
       h('span', { className: 'model mono' }, decision.modelKey),
-      h('span', { className: 'spread' }, decision.chosenProviderName ? '当前选 ' + decision.chosenProviderName : '没有可用供给'),
+      h('span', { className: 'spread' },
+        decision.chosenProviderName ? '当前选 ' + decision.chosenProviderName : '没有可用供给',
+        ctx.modeDiff
+          ? h('span', { className: 'hint', style: { display: 'inline', margin: '0 0 0 6px', color: 'var(--faint)' } },
+            '本页按「' + ctx.modeLabel + '」重排；真实选站仍按「' + ctx.daemonModeLabel + '」')
+          : null),
       decision.manual
         ? h(
             'button',
@@ -615,8 +676,12 @@ function decisionPanel(decision, ctx) {
 }
 
 /**
- * 「决策侧重」分段控件（照网页版 mode-inline）：三档离散选项，点一下写入
- * PATCH /api/settings { decisionMode }，再重取决策。
+ * 「决策侧重」分段控件（照网页版 mode-inline 的形状）：三档离散选项。
+ *
+ * 和网页端唯一的不同在这里：网页端这个开关写 `settings.decisionMode`（daemon 的全局
+ * 路由偏好，改了连网关选站一起变）；插件面板只让它在**本页**重排，点了立刻生效、
+ * 不发请求、不影响网页端。想改真实选站口径，去网页端改一次，面板默认就跟随它。
+ *
  * 只改排序口径、不改准入——能不能参选由下面的「放行可疑供给」独立控制，
  * 一个开关只改一件事，否则「我把侧重调到价格，可疑站就全回来了」这种锅说不清。
  */
@@ -844,39 +909,34 @@ function DecisionView(props) {
   var msg = msgPair[0]
   var setMsg = msgPair[1]
 
-  // 决策侧重：档位表由 daemon 下发（state.decisionModes），当前档 state.decisionMode；
+  // 决策侧重：档位表由 daemon 下发（state.decisionModes），默认档取 state.decisionMode；
   // 前端不另抄一份标签，否则改档位要改两处、迟早对不上。
+  // 本面板点选了档位就只用它重排这一页——不写 daemon，网页端与网关的选站口径不受影响。
   var modes = Array.isArray(state.decisionModes)
     ? state.decisionModes
     : Array.isArray(api.state && api.state.decisionModes) ? api.state.decisionModes : []
-  var decisionMode = String(state.decisionMode || (settings && settings.decisionMode) || 'value')
-  var modeSavingPair = React.useState(false)
-  var modeSaving = modeSavingPair[0]
-  var setModeSaving = modeSavingPair[1]
+  var daemonMode = String(state.decisionMode || (settings && settings.decisionMode) || 'value')
+  var modePair = React.useState(decisionViewMode)
+  var localMode = modePair[0]
+  var setLocalMode = modePair[1]
+  var decisionMode = localMode || daemonMode
 
   // 「按对话长度看」：只是换个角度看，不改排序、不改准入（模块级初值让切页签后保持）
   var bucketPair = React.useState(decisionSpeedBucket)
   var bucketKey = bucketPair[0]
   var setBucketKey = bucketPair[1]
 
+  /** 点档位立刻生效（本地状态，不等网络），点了再点回去等于跟随 daemon。 */
   function pickDecisionMode(key) {
     var next = String(key || '')
-    if (!next || next === decisionMode || modeSaving) return
-    setModeSaving(true)
-    setMsg({ kind: 'ok', text: '正在切换排序口径…' })
-    writeOp('PATCH', '/api/settings', { decisionMode: next })
-      .then(function (res) {
-        setModeSaving(false)
-        if (!(res && res.ok)) {
-          setMsg({ kind: 'err', text: '切换失败：' + ((res && res.error && res.error.message) || res.error || '未知错误') })
-          return
-        }
-        setMsg({ kind: 'ok', text: '已切到「' + (modes.filter(function (m) { return m.key === next })[0] || {}).label + '」：下面的顺序已经按新口径重排' })
-        loadDecisions(true)
-      }, function (error) {
-        setModeSaving(false)
-        setMsg({ kind: 'err', text: '切换失败：' + (error && error.message ? error.message : String(error)) })
-      })
+    if (!next) return
+    var meta = modes.filter(function (m) { return m.key === next })[0] || {}
+    decisionViewMode = next
+    setLocalMode(next)
+    setMsg({
+      kind: 'ok',
+      text: '本页已按「' + (meta.label || next) + '」重排（只影响这张表；网页端与网关的选站口径不变）',
+    })
   }
 
   var mountedRef = React.useRef(true)
@@ -951,12 +1011,19 @@ function DecisionView(props) {
   // 排序键列要显示「当前这一档」的名字（和网页端一样：表头副标题就是档位名），
   // 否则用户切到「价格」后看到一列数字却不知是名义价还是有效成本。
   var modeMeta = modes.filter(function (m) { return m.key === decisionMode })[0] || { label: '性价比' }
+  // daemon 自己的档位名：本页重排后要能说清「真实选站按哪一档」
+  var daemonModeMeta = modes.filter(function (m) { return m.key === daemonMode })[0] || { label: '性价比' }
 
   var ctx = React.useMemo(
     function () {
-      return { settings: settings, collapse: collapse, toggle: toggle, freeMap: freeMap, offers: offers, busy: busy, move: moveCandidate, reset: saveOrder, pin: pinTop, bucketKey: bucketKey, modeKey: decisionMode, modeLabel: modeMeta.label }
+      return {
+        settings: settings, collapse: collapse, toggle: toggle, freeMap: freeMap, offers: offers, busy: busy,
+        move: moveCandidate, reset: saveOrder, pin: pinTop, bucketKey: bucketKey,
+        modeKey: decisionMode, modeLabel: modeMeta.label,
+        modeDiff: decisionMode !== daemonMode, daemonModeLabel: daemonModeMeta.label,
+      }
     },
-    [settings, collapse, toggle, freeMap, offers, busy, bucketKey, decisionMode, modeMeta.label],
+    [settings, collapse, toggle, freeMap, offers, busy, bucketKey, decisionMode, modeMeta.label, daemonMode, daemonModeMeta.label],
   )
 
   var panels = React.useMemo(
@@ -1071,7 +1138,7 @@ function DecisionView(props) {
       h(DecisionModeSwitch, {
         modes: modes,
         current: decisionMode,
-        saving: modeSaving || loading,
+        saving: false,
         onPick: pickDecisionMode,
         inline: true,
       }),
@@ -1131,8 +1198,10 @@ function DecisionView(props) {
     h(
       'p',
       { className: 'hint' },
-      '按上方「决策侧重」排序（' + modeMeta.label + (modeMeta.desc ? '：' + modeMeta.desc : '') +
-        '），用「置顶」或 ↑↓ 手动调整「可用」那几条的先后——不可信的站不会因为你拖它而排到前面，排序偏好也改不了准入。',
+      '「决策侧重」只重排这一页（' + modeMeta.label + (modeMeta.desc ? '：' + modeMeta.desc : '') +
+        '），不写 daemon——网页端与网关的选站口径不会被这里改动' +
+        (decisionMode !== daemonMode ? '；现在真实选站仍是「' + daemonModeMeta.label + '」' : '') +
+        '。用「置顶」或 ↑↓ 手动调整「可用」那几条的先后——不可信的站不会因为你拖它而排到前面，排序偏好也改不了准入。',
     ),
     h('p', { className: 'hint' }, '第一行是「置顶」：固定当前排头并进入手动顺序，再点一次回到自动；其余行用 ↑↓ 上下挪。'),
     h(
