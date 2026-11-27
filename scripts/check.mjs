@@ -694,7 +694,20 @@ try {
         const bad = seen.filter((n) => n.props && (n.props.className === 'ma-tabs' || n.props.className === 'topbar'))
         if (bad.length) throw new Error('设置页仍渲染了 ' + bad.map((n) => n.props.className).join('/'))
         const pointed = seen.some((n) => n.props && n.props.href && String(n.props.href).startsWith('http://127.0.0.1:'))
-        if (!pointed) throw new Error('缺少网页版入口链接')
+        if (!pointed) {
+          // 内嵌运行时不带 web/：拿不到 runtime.web（或明确是 false）时，链接会让位给一行说明 —— 0.29.1
+          const texts = []
+          const grab = (node) => {
+            if (node === null || node === undefined) return
+            if (typeof node === 'string' || typeof node === 'number') { texts.push(String(node)); return }
+            if (Array.isArray(node)) { node.forEach(grab); return }
+            if (typeof node === 'object' && node.props) grab(node.props.children)
+          }
+          seen.forEach((n) => grab(n.props && n.props.children))
+          if (!texts.join(' ').includes('未随包提供网页端')) {
+            throw new Error('缺少网页版入口链接，也没给「未随包提供网页端」说明')
+          }
+        }
       }],
       ...['MonitorView', 'FreeView', 'PricesView', 'DecisionView', 'ProbesView', 'GatewayView', 'UsageView', 'BenchmarkView'].map((name) => [
         name + '（真实信封）',
@@ -2403,6 +2416,20 @@ try {
     /保留已有的 runtime\//.test(bundleScript)
   if (copiesOk) ok('打包脚本只拷 core/ + daemon/，并写 runtime.json（拷不到源就保留旧产物）')
   else fail('打包脚本', '没限制拷贝范围，或缺少 runtime.json / 兜底逻辑')
+
+  // 内嵌运行时不带 web/：`http://127.0.0.1:<port>/` 与 `/#help` 都是 404，
+  // 面板必须按 health.runtime.web 把「文档 / 网页版」入口藏起来，而不是让人点进 404。
+  const indexB = await readFile(join(root, 'lib', 'index.js'), 'utf8')
+  const webOk =
+    /export function hasWeb/.test(runtimeB) &&
+    /join\(runtimeDir, 'web', 'index\.html'\)/.test(runtimeB) &&
+    /web: hasWeb\(runtime\.dir\)/.test(indexB) &&
+    /var runtimeWeb = Boolean\(runtime && runtime\.web\)/.test(shellB) &&
+    /runtimeWeb\s*[\r\n]+\s*\? h\(/.test(shellB) &&
+    /settingsRuntimeWeb/.test(shellB) &&
+    /未随包提供网页端/.test(shellB)
+  if (webOk) ok('内嵌运行时不带 web/ 时藏掉「文档 / 网页版」入口（health.runtime.web 驱动）')
+  else fail('网页端入口', 'hasWeb 没接进 health，或面板仍无条件给 4319 网页链接')
 } catch (err) {
   fail('内嵌运行时', String(err && err.message ? err.message : err))
 }

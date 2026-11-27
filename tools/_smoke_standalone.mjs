@@ -55,6 +55,12 @@ try {
   if (!manifest || !manifest.version) throw new Error('runtime/runtime.json 读不到版本')
   log(`运行时解析 ✓  ${resolved.dir}（${resolved.source}，manage-api@${manifest.version}）`)
 
+  // 1b) 内嵌形态 deliberately 不带 web/：面板靠这个标记藏掉指向 4319 的入口
+  if (runtimeMod.hasWeb(resolved.dir) !== false) {
+    throw new Error('内嵌运行时应没有 web/（hasWeb 应为 false），否则面板会以为网页端可用')
+  }
+  log('网页端入口 ✓  hasWeb=false（内嵌不带 web/，面板据此隐藏「文档 / 网页版」）')
+
   // 2) 起 daemon：独立数据目录 + 独立端口，模拟全新机器
   const entry = join(resolved.dir, 'daemon', 'index.js')
   child = spawn(process.execPath, [entry, '--port', String(PORT)], {
