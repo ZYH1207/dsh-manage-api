@@ -1721,11 +1721,12 @@ try {
     fail('内联窗格残留', '还有 ctx.togglePane 或 panePair 状态')
   }
 
-  // 令牌格必须有填写/更换入口（网页版 [data-act=set-admin-token]）
-  if (/openModal\(id, 'token'\)/.test(monitorSrc) && /'更换' : '填写'/.test(monitorSrc)) {
-    ok('令牌格带「填写 / 更换」按钮 — 没填令牌的站也能直接在卡片上补')
+  // 手填令牌在 0.5 下线（网页版同口径）：卡片上不再有「填写 / 更换」入口，
+  // 登录态统一走「账号登录 / 导入登录态」，由刷新令牌自动续期。
+  if (!/openModal\(id, 'token'\)/.test(monitorSrc) && !/function MonitorTokenForm\(/.test(monitorSrc)) {
+    ok('手填令牌入口已下线 — 登录态统一走「账号登录」，不再让人手贴 Authorization')
   } else {
-    fail('令牌按钮', '缺 openModal(id, \'token\') 或「更换/填写」文案')
+    fail('令牌按钮', '还留着手填令牌入口（openModal(id, \'token\') 或 MonitorTokenForm）')
   }
 
   // 编辑入口 + 站点信息四栏
@@ -1753,11 +1754,11 @@ try {
     fail('新增 Key', '缺 MonitorKeysPane 或 POST /api/credentials')
   }
 
-  // 令牌保存后自动识别系别（与网页版 set-admin-token 一致）
-  if (/\/detect-kind'/.test(monitorSrc) && /KIND_LABEL/.test(monitorSrc)) {
-    ok('保存令牌后自动 detect-kind — 省掉「填完还得再点一次识别」')
+  // 登录成功后就地回显「识别为 X」（原来这一步挂在保存令牌后，令牌入口下线后挪到登录流程）
+  if (/KIND_LABEL/.test(monitorSrc) && /识别为 ' \+ label/.test(monitorSrc)) {
+    ok('账号登录成功后回显识别到的系别 — 省掉「登录完还得再点一次识别」')
   } else {
-    fail('令牌后识别', '缺 detect-kind 调用或 KIND_LABEL 回显')
+    fail('登录后识别', '缺 KIND_LABEL 回显')
   }
 
   // 分组胶囊的数据源：卡片一度还读 monitorBuildViews 的 groups（只有 key/label/ratio），
@@ -1770,17 +1771,18 @@ try {
   if (chipSourceOk) ok('分组胶囊读聚合结果（组名 + 数值倍率 + 配色），不会退化成「未分组」')
   else fail('分组胶囊数据源', '仍读 view.groups，或聚合结果缺 label / ratio')
 
-  // 令牌不再是单独一格（用户：令牌组件没存在的必要）：状态徽章 + 填/换按钮并进续期那一行，
-  // 三格 tiles 变成两格，tokenNode 与 monitorRenewal 在同一行里按顺序渲染。
+  // 令牌不再是单独一格（用户：令牌组件没存在的必要）：0.5 起手填令牌入口下线，
+  // 卡片上只剩 monitorRenewalTile（自动续期徽章 + 到期 + 立即续期/账号登录），tokenNode 不再存在。
   // 拖动手柄仍然要带名次（1/2/3…）。
   const bundleSrc = await readFile(join(root, 'lib/client.js'), 'utf8')
   const tokenTileOk =
-    /h\('div', \{ className: 'prov-renew'[\s\S]{0,400}?tokenNode,[\s\S]{0,400}?hasToken \? '更换' : '填写'\)?,[\s\S]{0,160}?monitorRenewal\(p, ctx\)/.test(monitorSrc) &&
+    /h\('div', \{ className: 'prov-renew'[\s\S]{0,400}?monitorRenewalTile\(p, ctx\)/.test(monitorSrc) &&
+    !/tokenNode/.test(monitorSrc) &&
     /rank: index \+ 1/.test(monitorSrc) &&
     /className: 'prov-tiles prov-tiles--2'/.test(monitorSrc) &&
     !/className: 'prov-tiles prov-tiles--3'/.test(monitorSrc)
-  if (tokenTileOk) ok('令牌并进续期行（状态 + 填/换 + 立即续期同一行），手柄带名次')
-  else fail('令牌行', '令牌没并进 prov-renew 行、三格 tiles 没收敛成两格，或手柄缺名次')
+  if (tokenTileOk) ok('续期瓦片独占续期行（未登录/已过期/自动/不续期 + 到期 + 立即续期），手柄带名次')
+  else fail('续期行', 'prov-renew 里不是 monitorRenewalTile、还残留 tokenNode、三格 tiles 没收敛成两格，或手柄缺名次')
 
 } catch (err) {
   fail('站点卡与网页端对齐', String(err && err.message ? err.message : err))
@@ -1975,10 +1977,12 @@ try {
   // 失败行只说「失败」等于把排查推给控制台：要写清是哪家站、什么原因、试了几家，
   // 以及「失败是网关自己拦的」和「站点真的挂了」的区别（老 daemon 没有 failures 也要能渲染）
   const outcomeOk =
-    /function gatewayOutcomeCell\(row, ok\)/.test(gwSrc) &&
+    /function gatewayOutcomeCell\(row\)/.test(gwSrc) &&
     /row\.failures/.test(gwSrc) && /gatewayBlocked/.test(gwSrc) && /request-scoped/.test(gwSrc) &&
-    /这条日志是旧版本记的/.test(gwSrc)
-  if (outcomeOk) ok('失败行写清失败原因（站点 + 原因 + 试了几家 + 是否网关拦下），老日志有兜底文案')
+    /这条日志是旧版本记的/.test(gwSrc) &&
+    /outcome === 'ok-cut'/.test(gwSrc) && /已交付 · 客户端先关/.test(gwSrc) &&
+    /outcome === 'client-aborted'/.test(gwSrc) && /'取消'/.test(gwSrc)
+  if (outcomeOk) ok('失败行写清失败原因（站点 + 原因 + 试了几家 + 是否网关拦下），断流四态 + 老日志兜底')
   else fail('失败行原因', 'gatewayOutcomeCell 缺 failures / gatewayBlocked / request-scoped / 老日志兜底')
 
   // daemon 的 /api/state 已经按时间倒序（server.js: `(db.routing || []).slice(-40).reverse()`）。

@@ -53,57 +53,228 @@ function decisionPriceText(cny, settings) {
   return fmtMoney(cny)
 }
 
+/** 真实速度按对话长度分三档（daemon 的 PROMPT_BUCKETS：<60k 短 / 60–180k 中 / ≥180k 长）。
+ *  首字不是一个站点常数，而是对话长度的函数：同一家站短对话 5 秒、长对话 9 秒很常见
+ *  （实测 50–120k 档 5.3s → 200k 以上 34.9s）。所以「首字」「输出速度」两列只显示当前
+ *  选中档的数字，档位由工具栏的分段控件决定——不分档就把两档混在一列里比，等于拿苹果比橘子。 */
+var DECISION_BUCKET_LABEL = { short: '短对话', mid: '中等对话', long: '长对话' }
+var DECISION_BUCKET_KEYS = ['short', 'mid', 'long']
+// 模块级：切到别的页签再回来还停在刚才那一档
+var decisionSpeedBucket = 'long'
+
+function decisionBucketName(key) {
+  return DECISION_BUCKET_LABEL[key] || ''
+}
+
+/** 「短对话 5.3s / 中等对话 16.7s / 长对话 34.9s」——一眼看出这家站越聊越慢的陡度。 */
+function decisionBucketSummary(byBucket) {
+  if (!byBucket || typeof byBucket !== 'object') return ''
+  var parts = []
+  for (var i = 0; i < DECISION_BUCKET_KEYS.length; i++) {
+    var key = DECISION_BUCKET_KEYS[i]
+    var stat = byBucket[key]
+    var ttft = Number(stat && stat.ttftMs)
+    if (!Number.isFinite(ttft) || ttft <= 0) continue
+    parts.push(DECISION_BUCKET_LABEL[key] + ' ' + (ttft / 1000).toFixed(1) + 's')
+  }
+  return parts.join(' / ')
+}
+
+/** 两列速度的取数：当前档实测 → 退回全档实测 → 探针。退回了就要在第二行写明。 */
+function decisionSpeedPick(candidate, bucketKey) {
+  if (!candidate) return null
+  var detail = candidate.experienceDetail || {}
+  var key = bucketKey || 'long'
+  var stat = (candidate.trafficSpeedByBucket || {})[key]
+  var bucketTtft = Number(stat && stat.ttftMs)
+  if (Number.isFinite(bucketTtft) && bucketTtft > 0) {
+    var bucketTps = Number(stat && stat.tps)
+    return {
+      source: 'bucket',
+      bucket: key,
+      ttftMs: bucketTtft,
+      tps: Number.isFinite(bucketTps) && bucketTps > 0 ? bucketTps : null,
+      samples: Number(stat && stat.samples) || 0,
+      relMs: null,
+    }
+  }
+  var realTtft = Number(detail.ttftMs)
+  if (detail.tier === 'real' && Number.isFinite(realTtft) && realTtft > 0) {
+    var realTps = Number(detail.tps)
+    return {
+      source: 'real-all',
+      bucket: detail.bucket || candidate.trafficTtftBucket || null,
+      ttftMs: realTtft,
+      tps: Number.isFinite(realTps) && realTps > 0 ? realTps : null,
+      samples: Number(candidate.trafficSpeedSamples) || 0,
+      relMs: null,
+    }
+  }
+  var probeTtft = Number(candidate.ttftMs)
+  if (Number.isFinite(probeTtft) && probeTtft > 0) {
+    var probeTps = Number(candidate.tps)
+    return {
+      source: 'probe',
+      bucket: null,
+      ttftMs: probeTtft,
+      tps: Number.isFinite(probeTps) && probeTps > 0 ? probeTps : null,
+      samples: 0,
+      relMs: typeof candidate.ttftRelMs === 'number' ? candidate.ttftRelMs : null,
+    }
+  }
+  return null
+}
+
+/** 毫秒 → 「9.2 秒」/「820ms」。秒比毫秒好读，但短于 1 秒还是毫秒精确。 */
+function decisionDurationText(ms) {
+  var n = Number(ms)
+  if (!Number.isFinite(n) || n <= 0) return '—'
+  return n >= 1000 ? (n / 1000).toFixed(1) + ' 秒' : Math.round(n) + 'ms'
+}
+
+/** 同一家站「长对话比短对话慢多少倍」；两档都有样本才算得出来。 */
+function decisionSlowdown(byBucket) {
+  if (!byBucket || typeof byBucket !== 'object') return null
+  var short = Number(byBucket.short && byBucket.short.ttftMs)
+  var long = Number(byBucket.long && byBucket.long.ttftMs)
+  if (!Number.isFinite(short) || short <= 0) return null
+  if (!Number.isFinite(long) || long <= 0) return null
+  return long / short
+}
+
+function decisionSourceLine(pick) {
+  var bucket = pick.bucket ? decisionBucketName(pick.bucket) : ''
+  if (pick.source === 'bucket') {
+    return pick.samples + ' 次实测请求' + (bucket ? ' · ' + bucket : '')
+  }
+  if (pick.source === 'real-all') {
+    return '实测·未同档' + (bucket ? ' · ' + bucket : '')
+  }
+  return '探针 · 只有短请求测试'
+}
+
+/** 可靠度 = 质量 ÷ 快慢；快慢缺失时就是质量本身。 */
+function decisionReliability(candidate) {
+  var exp = Number(candidate && candidate.experience)
+  if (!Number.isFinite(exp) || exp <= 0) return candidate.quality
+  return candidate.quality / exp
+}
+
+/** 快慢的拆解说明（悬浮提示）：1.00 = 该模型的通常水平，不是「及格线」，也不封顶。
+ *  倍数写在这里是因为用户看不到「首字 5898ms 到底算快算慢」——尺子是同一模型的其他站。 */
+function decisionExperienceTitle(candidate) {
+  var d = candidate && candidate.experienceDetail
+  if (!d || !d.baseline) return ''
+  var tier = d.tier === 'real' ? d.baseline.real || {} : d.baseline.probe || d.baseline
+  var parts = []
+  if (tier.ttft) parts.push('同类站首字一般 ' + Math.round(tier.ttft) + 'ms')
+  if (tier.tps) parts.push('同类站出字一般 ' + Number(tier.tps).toFixed(1) + ' tok/s')
+  if (d.source === 'none') return '没测到首字与速度，按通常水平 1.00 计（不奖不罚）'
+  var scale
+  if (d.tier === 'real') {
+    var bucket = decisionBucketName(d.bucket || candidate.trafficTtftBucket)
+    scale =
+      d.bucketMatched === false
+        ? '这一档是真实流量，但还没有「同档」样本：先按全部实测算，且不给超额——不同前缀长度之间不可比'
+        : '这一档是真实流量（你自己请求的实测值）' + (bucket ? '：' + bucket : '')
+  } else {
+    scale = '这一档只有探针数据（1k 级短请求），只能证明「不慢」，所以最高 1.00'
+  }
+  var rows = decisionBucketSummary(candidate.trafficSpeedByBucket)
+  var text =
+    '快慢 = 首字分 × 速度分的几何平均；1.00 = 该档的通常水平：首字分 ' +
+    Number(d.ttftScore).toFixed(2) +
+    ' × 速度分 ' +
+    Number(d.tpsScore).toFixed(2) +
+    (parts.length ? '（' + parts.join(' · ') + '）' : '') +
+    '\n' +
+    scale
+  if (rows) text += '\n各档首字一般：' + rows
+  if (d.capped) text += '\n' + (d.tier === 'real' ? '未同档，不给超额，已压回 1.00' : '探针档不给超额，已压回 1.00')
+  var confidence = Number(d.confidence)
+  if (Number.isFinite(confidence) && confidence < 1 && d.samples) {
+    text += '\n实测只有 ' + d.samples + ' 条样本，偏差按 ' + Math.round(confidence * 100) + '% 计入'
+  }
+  return text
+}
+
 function decisionRow(candidate, index, decision, ctx) {
   var badge = decisionStatus(candidate)
   var isChosen = candidate.offerId === decision.chosenOfferId
   var busy = ctx.busy !== '' && ctx.busy !== decision.modelKey
+  // 只有第一行把「上移」换成「置顶」——第一行本来也没法再往上挪。
+  // 置顶 = 冻结当前排头（写一条手动顺序）；再点一次清空手动顺序 = 回到自动。
+  var pinned = Boolean(candidate.routable) && Boolean(decision.manual) && index === 0
+  var downButton = h(
+    'button',
+    {
+      key: 'down',
+      type: 'button',
+      className: 'ghost tiny',
+      disabled: busy,
+      title: '下移（只在可路由的候选之间调换，手动顺序优先于自动排序）',
+      onClick: function () {
+        ctx.move(decision, candidate.offerId, 'down')
+      },
+    },
+    '↓',
+  )
   var arrows = candidate.routable
-    ? [
-        h(
-          'button',
-          {
-            key: 'up',
-            type: 'button',
-            className: 'ghost tiny',
-            disabled: busy,
-            title: '上移（只在可路由的候选之间调换，手动顺序优先于自动排序）',
-            onClick: function () {
-              ctx.move(decision, candidate.offerId, 'up')
+    ? index === 0
+      ? [
+          h(
+            'button',
+            {
+              key: 'pin',
+              type: 'button',
+              className: 'ghost tiny' + (pinned ? ' pinned' : ''),
+              disabled: busy,
+              title: pinned ? '取消置顶：清空手动顺序，回到自动排序' : '置顶：固定当前排头，并进入手动顺序',
+              onClick: function () {
+                ctx.pin(decision, candidate.offerId)
+              },
             },
-          },
-          '↑',
-        ),
-        h(
-          'button',
-          {
-            key: 'down',
-            type: 'button',
-            className: 'ghost tiny',
-            disabled: busy,
-            title: '下移（只在可路由的候选之间调换，手动顺序优先于自动排序）',
-            onClick: function () {
-              ctx.move(decision, candidate.offerId, 'down')
+            pinned ? '取消置顶' : '置顶',
+          ),
+          downButton,
+        ]
+      : [
+          h(
+            'button',
+            {
+              key: 'up',
+              type: 'button',
+              className: 'ghost tiny',
+              disabled: busy,
+              title: '上移（只在可路由的候选之间调换，手动顺序优先于自动排序）',
+              onClick: function () {
+                ctx.move(decision, candidate.offerId, 'up')
+              },
             },
-          },
-          '↓',
-        ),
-      ]
+            '↑',
+          ),
+          downButton,
+        ]
     : null
   var showUpstream = candidate.upstreamName && candidate.upstreamName !== decision.modelKey
-  // 质量列：daemon 0.4 起质量 = 可靠度（可用率 × 完整性）× 体验分（首字分^0.6 × 速度分^0.4，
-  // 尺子是同模型在售供给的中位）。只给最终值的话，看到 2.38 会以为算错了，所以拆开写。
+  // 质量列：daemon 0.5 起质量 = 可靠度（可用率 × 完整性）× 快慢（首字分 × 速度分的几何平均，
+  // 尺子是同一模型同档供给的典型值时）。只给最终值的话，看到 2.38 会以为算错了，所以拆开写。
   // 用户明确要求：三行纯文本，不用彩色、不折叠、不靠悬浮——所以在窄列里就折两行小字。
   var qualitySub = null
   if (candidate.quality !== null && candidate.quality !== undefined) {
     var expScore = Number(candidate.experience)
-    var reliability =
-      Number.isFinite(expScore) && expScore > 0 ? candidate.quality / expScore : candidate.quality
+    var reliability = decisionReliability(candidate)
     var expDetail = candidate.experienceDetail || {}
-    var expText = Number.isFinite(expScore)
-      ? Math.abs(expScore - 1) > 0.005
-        ? '体验 ' + expScore.toFixed(2) + (expDetail.tier === 'real' ? '' : '（探针）')
-        : '体验中位'
-      : ''
+    // 快慢后面标一档：实测（有真实流量）/ 实测·未同档 / 探针（只有短请求）
+    var tierMark = expDetail.tier === 'real' ? (expDetail.bucketMatched === false ? '实测·未同档' : '实测') : '探针'
+    var cappedMark = expDetail.capped ? ' 压回' : ''
+    var expText = ''
+    if (Number.isFinite(expScore)) {
+      expText =
+        Math.abs(expScore - 1) > 0.005
+          ? '快慢 ' + expScore.toFixed(2) + (expDetail.tier === 'real' ? '' : '（' + tierMark + '）')
+          : '通常水平（' + tierMark + cappedMark + '）'
+    }
     qualitySub = h(
       'div',
       null,
@@ -111,15 +282,66 @@ function decisionRow(candidate, index, decision, ctx) {
         'div',
         {
           className: 'sub',
-          title: '质量 = 可靠度 × 体验分。可靠度 = 可用率 × 完整性；体验分 = 首字分^0.6 × 速度分^0.4，尺子是同模型中位，1.00 就是中位水平（>1 表示比中位快，不封顶）',
+          title:
+            decisionExperienceTitle(candidate) ||
+            '质量 = 可靠度 × 快慢。可靠度 = 可用率 × 完整性；快慢 = 首字分 × 速度分的几何平均，1.00 = 该档通常水平（>1 表示比同类站快，不封顶）',
         },
-        '可靠度 ' + reliability.toFixed(2) + (expText ? ' × ' + expText : ''),
+        '可靠度 ' + Number(reliability).toFixed(2) + (expText ? ' × ' + expText : ''),
       ),
       Number.isFinite(Number(candidate.samples))
         ? h('div', { className: 'sub' }, fmtInt(candidate.samples) + ' 样本')
         : null,
     )
   }
+
+  // 首字 / 输出速度：只显示「当前选中档」的数字（档位由工具栏的分段控件决定），
+  // 这一档没样本时按 全档实测 → 探针 逐级退回，并把「退回了」明写在第二行。
+  var pick = decisionSpeedPick(candidate, ctx.bucketKey)
+  var speedSummary = decisionBucketSummary(candidate.trafficSpeedByBucket)
+  var ttfsTitle
+  if (!pick) {
+    ttfsTitle = '既没有真实流量样本，也没有探针结果'
+  } else if (pick.source === 'probe') {
+    ttfsTitle = '探针是 1k 级短请求，只能证明「这个站不慢」；真实长对话的首字会比它慢很多'
+  } else {
+    ttfsTitle = '真实流量实测：你自己发出去的请求真正等了多久才等到第一个字'
+    if (speedSummary) ttfsTitle += '\n各档首字一般：' + speedSummary
+  }
+  var ratio = decisionSlowdown(candidate.trafficSpeedByBucket)
+  var ttfsCell = h(
+    'td',
+    { className: 'num' },
+    h('div', { title: ttfsTitle, style: pick ? null : { color: 'var(--faint)' } }, pick ? decisionDurationText(pick.ttftMs) : '—'),
+    pick ? h('div', { className: 'sub' }, decisionSourceLine(pick)) : null,
+    // 「越聊越慢」：长对话 ÷ 短对话。看得出是「本来就慢」还是「短档还行、长档崩了」
+    ratio && ctx.bucketKey === 'long'
+      ? h(
+          'div',
+          { className: 'sub', title: '同一家站：长对话的首字 ÷ 短对话的首字。1.5 倍以内算平稳，3 倍以上说明它扛不住长上下文' },
+          '比短对话慢 ' + ratio.toFixed(1) + '×',
+        )
+      : null,
+    pick && pick.relMs !== null && pick.relMs > 0
+      ? h(
+          'div',
+          { className: 'sub', title: '同一轮探针里比最快的那条慢多少：已扣掉本机带宽/链路的公共延迟，跨轮可比' },
+          '+' + pick.relMs + 'ms',
+        )
+      : null,
+  )
+  var tpsCell = h(
+    'td',
+    { className: 'num' },
+    h(
+      'div',
+      {
+        title: pick && pick.tps ? '扣掉首字之后，解码阶段每秒输出的 token 数' : '没有解码速度样本：首字到了但输出 token 太少时算不出来',
+        style: pick && pick.tps ? null : { color: 'var(--faint)' },
+      },
+      pick && pick.tps ? pick.tps.toFixed(1) + ' tok/s' : '—',
+    ),
+    pick && pick.tps ? h('div', { className: 'sub' }, decisionSourceLine(pick)) : null,
+  )
   // 缓存命中率：不出新列（不动表头布局），挂在价格格下面。
   // 三种出处必须分开写：实测=经过网关的逐单记账加权；探针=合成短前缀连发两次；
   // 先验=没测到时按全局中位折算（不当作 0，否则新站会被系统性排到后面）。
@@ -150,8 +372,13 @@ function decisionRow(candidate, index, decision, ctx) {
   return h(
     'tr',
     { key: candidate.offerId || 'c' + index, className: isChosen ? 'cheapest' : undefined },
-    h('td', { style: { whiteSpace: 'nowrap' } }, arrows),
-    h('td', { className: 'num', style: { color: 'var(--faint)' } }, index + 1),
+    // 置顶/↑↓ 与序号同一格（网页版也是这么排的）：第一行没有「上移」，只有「置顶」
+    h(
+      'td',
+      { className: 'num', style: { whiteSpace: 'nowrap' } },
+      arrows,
+      h('span', { style: { color: 'var(--faint)' } }, index + 1),
+    ),
     h(
       'td',
       null,
@@ -180,11 +407,14 @@ function decisionRow(candidate, index, decision, ctx) {
             'span',
             {
               className: 'badge ' + (typeof pricingGroupChipClass === 'function' ? pricingGroupChipClass(ctx.offers, candidate.providerId, candidate.group) : ''),
+              title: candidate.group,
             },
-            candidate.group,
+            h('span', { className: 'group-name' }, candidate.group),
           )
         : h('span', { style: { color: 'var(--faint)' } }, '默认'),
     ),
+    ttfsCell,
+    tpsCell,
     h('td', { className: 'num' }, candidate.price === null || candidate.price === undefined ? '—' : decisionPriceText(candidate.price, ctx.settings), priceSub),
     h(
       'td',
@@ -197,7 +427,6 @@ function decisionRow(candidate, index, decision, ctx) {
       { className: 'num' },
       candidate.effective === null || candidate.effective === undefined ? '—' : decisionPriceText(candidate.effective, ctx.settings),
     ),
-    h('td', { className: 'num' }, candidate.ttftMs === null || candidate.ttftMs === undefined ? '—' : candidate.ttftMs + 'ms'),
     h(
       'td',
       null,
@@ -261,14 +490,32 @@ function decisionPanel(decision, ctx) {
             h(
               'tr',
               null,
-              h('th', { style: { width: '66px' } }),
-              h('th', { className: 'num' }, '#'),
+              h(
+                'th',
+                {
+                  className: 'num',
+                  style: { width: '104px' },
+                  title: '第一行是「置顶」：固定当前排头并进入手动顺序，再点一次回到自动；其余行用 ↑↓ 上下挪',
+                },
+                '#',
+              ),
               h('th', null, '站点'),
               h('th', null, '分组'),
-              h('th', { className: 'num' }, '价格'),
-              h('th', { className: 'num' }, '质量'),
+              h(
+                'th',
+                { className: 'num', title: 'TTFS：从发出请求到看见第一个字。数字是「当前选中档」的实测值' },
+                '首字TTFS',
+                h('div', { className: 'sub' }, '等第一个字'),
+              ),
+              h(
+                'th',
+                { className: 'num', title: 'TPS：第一个字到了之后，每秒输出多少 token' },
+                '输出速度TPS',
+                h('div', { className: 'sub' }, '每秒出多少字'),
+              ),
+              h('th', { className: 'num' }, '价格', h('div', { className: 'sub' }, '每百万 token')),
+              h('th', { className: 'num' }, '质量', h('div', { className: 'sub' }, '可靠度 × 快慢')),
               h('th', { className: 'num' }, '有效成本'),
-              h('th', { className: 'num' }, '首字'),
               h('th', null, '状态'),
             ),
           ),
@@ -305,6 +552,43 @@ function DecisionModeSwitch(props) {
           onClick: function () { if (!saving) props.onPick(mode.key) },
         }, mode.label)
       })))
+}
+
+/**
+ * 「按对话长度看」分段控件：只影响这一页的显示，不改变谁被选中——选站用的是每次
+ * 请求自己的实际大小（daemon 按请求的 promptTokens 分档取尺子）。这里给的是
+ * 「你想用哪种长度的眼睛看这家站」：首字随对话变长而变慢是常态，不分档就得拿最短的
+ * 请求和最长的一起比，谁快谁慢全凭运气。
+ */
+function DecisionBucketSwitch(props) {
+  var current = props.current || 'long'
+  return h(
+    'div',
+    {
+      className: 'mode-inline',
+      style: { marginBottom: '10px' },
+      title: '首字随对话变长而变慢：同一家站短对话 5 秒、长对话 9 秒很常见。选一个长度，首字和输出速度两列都只按这一档显示，横向才有可比性',
+    },
+    h('span', { className: 'mode-inline-label' }, '按对话长度看'),
+    h(
+      'div',
+      { className: 'seg' },
+      DECISION_BUCKET_KEYS.map(function (key) {
+        return h(
+          'button',
+          {
+            key: key,
+            type: 'button',
+            className: key === current ? 'active' : '',
+            onClick: function () {
+              if (key !== current) props.onPick(key)
+            },
+          },
+          DECISION_BUCKET_LABEL[key],
+        )
+      }),
+    ),
+  )
 }
 
 function DecisionUntrustedSwitch(props) {
@@ -344,7 +628,7 @@ function DecisionUntrustedSwitch(props) {
             h(
               'div',
               { className: 'desc' },
-              '它们仍然按「价格 ÷ 质量」排序——质量差一半，成本就翻倍，只有便宜到足够多才会被选中。快慢由质量里的体验分折算，不受这个开关影响。如果你更在意输出是否可信，把这个开关关掉。',
+              '它们按「有效成本 = 价格 ÷ 质量」排序——质量差一半，成本就翻倍，只有便宜到足够多才会被选中。快慢由质量里的首字分与速度分折算，不受这个开关影响。如果你更在意输出是否可信，把这个开关关掉。',
             ),
           ),
         )
@@ -480,6 +764,11 @@ function DecisionView(props) {
   var modeSaving = modeSavingPair[0]
   var setModeSaving = modeSavingPair[1]
 
+  // 「按对话长度看」：只是换个角度看，不改排序、不改准入（模块级初值让切页签后保持）
+  var bucketPair = React.useState(decisionSpeedBucket)
+  var bucketKey = bucketPair[0]
+  var setBucketKey = bucketPair[1]
+
   function pickDecisionMode(key) {
     var next = String(key || '')
     if (!next || next === decisionMode || modeSaving) return
@@ -550,11 +839,30 @@ function DecisionView(props) {
     saveOrder(decision, ids)
   }
 
+  /** 置顶：冻结当前排头（把可路由候选的现有顺序整体写成手动顺序），再点一次清空手动顺序。
+   *  和网页版同语义：不挑站、不换站，只是让「谁先上」别在一次抖动里被重排。 */
+  function pinTop(decision, offerId) {
+    var ids = (decision.candidates || [])
+      .filter(function (c) {
+        return c.routable
+      })
+      .map(function (c) {
+        return c.offerId
+      })
+    if (!ids.length) return
+    var isPinned = Boolean(decision.manual) && ids[0] === offerId
+    saveOrder(
+      decision,
+      isPinned ? [] : ids,
+      isPinned ? '已取消置顶，回到自动排序' : '已固定排头顺序，进入手动模式',
+    )
+  }
+
   var ctx = React.useMemo(
     function () {
-      return { settings: settings, collapse: collapse, toggle: toggle, freeMap: freeMap, offers: offers, busy: busy, move: moveCandidate, reset: saveOrder }
+      return { settings: settings, collapse: collapse, toggle: toggle, freeMap: freeMap, offers: offers, busy: busy, move: moveCandidate, reset: saveOrder, pin: pinTop, bucketKey: bucketKey }
     },
-    [settings, collapse, toggle, freeMap, offers, busy],
+    [settings, collapse, toggle, freeMap, offers, busy, bucketKey],
   )
 
   var panels = React.useMemo(
@@ -710,6 +1018,13 @@ function DecisionView(props) {
       saving: modeSaving || loading,
       onPick: pickDecisionMode,
     }),
+    h(DecisionBucketSwitch, {
+      current: bucketKey,
+      onPick: function (key) {
+        decisionSpeedBucket = key
+        setBucketKey(key)
+      },
+    }),
     h(DecisionUntrustedSwitch, {
       settings: settings,
       loading: loading,
@@ -725,7 +1040,17 @@ function DecisionView(props) {
         )
       : null,
     h('p', { className: 'hint' }, decisionLiveHitText(state)),
-    h('p', { className: 'hint' }, '默认按「有效成本 = 混合价 ÷ 质量」排序：混合价按输入/输出占比加权，输入价再按实测缓存命中率打折（命中越多越便宜，折扣系数默认 0.9）；质量 = 可靠度 × 体验分。用 ↑↓ 手动调整「可用」那几条的先后——不可信的站不会因为你拖它而排到前面。'),
+    h(
+      'p',
+      { className: 'hint' },
+      '默认按「有效成本 = 混合价 ÷ 质量」排序：混合价按输入/输出占比加权，输入价再按实测缓存命中率打折（命中越多越便宜，折扣系数默认 0.9）；质量 = 可靠度 × 快慢。用「置顶」或 ↑↓ 手动调整先后——只在「可用」的站之间有效，不可信的站不会因为你拖它而排到前面。',
+    ),
+    h('p', { className: 'hint' }, '第一行是「置顶」：固定当前排头并进入手动顺序，再点一次回到自动；其余行用 ↑↓ 上下挪。'),
+    h(
+      'p',
+      { className: 'hint' },
+      '首字与输出速度按「按对话长度看」选中的那一档显示（短 <60k / 中等 60–180k / 长 ≥180k token）：这一档没有真实流量样本时逐级退回全档实测、再退回探针，第二行会写明是哪种数。',
+    ),
     h(
       'p',
       { className: 'hint' },

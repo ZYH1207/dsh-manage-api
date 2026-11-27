@@ -78,6 +78,30 @@ function OverviewSpendCard(props) {
   var rangePair = React.useState('today')
   var range = rangePair[0]
   var setRange = rangePair[1]
+  // 「全部续期」：登录态失效的站依次续一次，再重拉一遍数据（state + monitor）。
+  var renewPair = React.useState(false)
+  var renewing = renewPair[0]
+  var setRenewing = renewPair[1]
+  var notePair = React.useState('')
+  var renewNote = notePair[0]
+  var setRenewNote = notePair[1]
+  var providers = props.providers || []
+  function renewAll() {
+    if (renewing) return
+    setRenewing(true)
+    setRenewNote('')
+    monitorRenewAllExpired(providers).then(function (res) {
+      setRenewing(false)
+      if (!res || res.ok + res.fail === 0) {
+        setRenewNote('没有需要续期的站点')
+        return
+      }
+      setRenewNote(res.fail > 0
+        ? '续期 ' + res.ok + ' 个，' + res.fail + ' 个失败：' + res.error
+        : '已续期 ' + res.ok + ' 个站点')
+      if (res.ok > 0 && typeof props.onReload === 'function') props.onReload()
+    })
+  }
   if (data === null) {
     return monitorKpiCard('ov-spend', {
       k: [h('span', { key: 'k-em', className: 'k-em' }, '真实花费'), ' · 今天'],
@@ -85,10 +109,15 @@ function OverviewSpendCard(props) {
       sub: '正在读站点账单',
       ic: 'receipt',
       tint: 'tint-warn',
-      hint: '站点账单接口读到的真实扣费 | 按「默认充值汇率」换算成人民币 | 读不到账单时先检查站点令牌',
+      hint: '站点账单接口读到的真实扣费 | 按「默认充值汇率」换算成人民币 | 读不到账单时先去站点页重新账号登录',
     })
   }
-  return monitorKpiCard('ov-spend', monitorSpendKpi(data, settings, range, setRange))
+  return monitorKpiCard('ov-spend', monitorSpendKpi(data, settings, range, setRange, {
+    providers: providers,
+    renewing: renewing,
+    renewNote: renewNote,
+    onRenewAll: renewAll,
+  }))
 }
 
 function OverviewStats(props) {
@@ -175,7 +204,7 @@ function OverviewStats(props) {
       tint: 'tint-accent',
       hint: '近 7 天采集到余额的站点合计（外币站按当前汇率折算）；没有采集记录的站不计入，副标题标了覆盖数和余额快照时间——采集失败时这个数字会停在旧值',
     }),
-    h(OverviewSpendCard, { settings: settings, data: props.spendData }),
+    h(OverviewSpendCard, { settings: settings, data: props.spendData, providers: providers, onReload: props.onReload }),
     monitorKpiCard('ov-offers', {
       k: '模型供给',
       v: offersValue,
@@ -266,7 +295,8 @@ function OverviewView(props) {
   var routing = state.routing || []
 
   // 余额概览 / 真实花费的数据源：概览页自己拉一次 GET /api/monitor（与站点页同接口）。
-  // 「刷新」后 state.settings 是新对象 → effect 依赖变化 → 自动重拉。
+  // 「刷新」后 state.settings 是新对象 → effect 依赖变化 → 自动重拉；
+  // 顶栏「全站刷新」再叠一个 refreshSeq：settings 没变的站点（只改了别处）也能强制重拉。
   var daysPair = React.useState(7)
   var chartDays = daysPair[0]
   var setChartDays = daysPair[1]
@@ -287,7 +317,7 @@ function OverviewView(props) {
       })
       return function () { alive = false }
     },
-    [chartDays, state.settings],
+    [chartDays, state.settings, props.refreshSeq],
   )
 
   // 探针判定有问题的供给——按站点聚合，避免同一个站刷屏
@@ -463,6 +493,7 @@ function OverviewView(props) {
       providers: providers,
       settings: state.settings || {},
       spendData: monitorData,
+      onReload: props.onReload,
     }),
     h('div', { className: 'monitor-cols monitor-cols--overview' },
       h(MonitorChartCard, {

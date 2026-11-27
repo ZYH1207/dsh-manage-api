@@ -329,7 +329,8 @@ function probesOfferRows(provider, offers, ctx) {
           { className: 'mono' },
           offer.upstreamName,
           offer.group
-            ? h('span', { className: 'badge ' + probesChip(ctx.offers, offer.providerId, offer.group) }, offer.group)
+            ? h('span', { className: 'badge ' + probesChip(ctx.offers, offer.providerId, offer.group) },
+                h('span', { className: 'group-name', title: offer.group }, offer.group))
             : null,
           hasDetail ? h('span', { style: { color: 'var(--faint)', fontSize: '10px' } }, ' ▾') : null,
         ),
@@ -524,17 +525,25 @@ function ProbesView(props) {
   function runAll() {
     setProbingAll(true)
     setNotice(null)
-    writeOp('POST', '/api/probes/run', { limit: 5 }).then(function (res) {
+    // 一次 20 个：0.5 起后端按「最久没探的」轮转，不会再永远只打同一批（以前硬写 5）。
+    writeOp('POST', '/api/probes/run', { limit: 20 }).then(function (res) {
       setProbingAll(false)
       if (!res || !res.ok) {
         setNotice({ tone: 'danger', text: (res && (res.error || res.message)) || '探测失败' })
         return
       }
       var summary = res.summary || {}
-      setNotice({
-        tone: 'ok',
-        text: summary.probed === undefined ? '探测完成，最多取了 5 个最缺证据的供给' : '探测完成：' + summary.probed + ' 个供给' + (summary.failed ? '，' + summary.failed + ' 个失败' : ''),
-      })
+      var rows = Array.isArray(summary.probeResults) ? summary.probeResults : []
+      var text
+      if (rows.length === 0) {
+        text = '探测完成，评分已更新'
+      } else {
+        var okCount = rows.filter(function (r) { return r && r.ok }).length
+        var cooling = rows.filter(function (r) { return r && r.skipped === 'cooling' }).length
+        text = '探测 ' + (rows.length - cooling) + ' 个，成功 ' + okCount
+        if (cooling) text += '，' + cooling + ' 个在冷却中跳过'
+      }
+      setNotice({ tone: 'ok', text: text })
       reloadNow()
     })
   }
@@ -684,7 +693,7 @@ function ProbesView(props) {
           h(
             'div',
             { className: 'hint', style: { margin: '4px 0 0' } },
-            '每个模型发 5 个请求：指纹 + 计费、截断、缓存（连发两次）、身份自述。结果进入评分，路由据此排除可疑的站。',
+            '每个模型发 3~5 个请求：指纹 + 计费、截断，必要时再问身份自述、连发两次缓存。结果进入评分，路由据此排除可疑的站。',
           ),
         ),
         h(
@@ -693,11 +702,11 @@ function ProbesView(props) {
             className: 'primary',
             type: 'button',
             disabled: probingAll || Boolean(busyOffer),
-            title: 'POST /api/probes/run（limit: 5，取最缺证据的 5 个供给）',
+            title: 'POST /api/probes/run（limit: 20，按最久没探的轮转）',
             onClick: runAll,
           },
           Icon('play', { size: 14 }),
-          probingAll ? '探测中…' : '探测全部',
+          probingAll ? '探测中…' : '探测全部（最多 20 个）',
         ),
       ),
       h(

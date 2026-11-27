@@ -343,7 +343,8 @@ function monitorBuildAlerts(state, views) {
     }
   })
   ;(Array.isArray(state.routing) ? state.routing : []).slice(0, 12).forEach(function (r, i) {
-    if (!r || r.outcome === 'ok') return
+    // ok-cut = 流已经交付给客户端、只是客户端自己先关了连接（0.5 新口径），不是失败。
+    if (!r || r.outcome === 'ok' || r.outcome === 'ok-cut') return
     var fails = Array.isArray(r.failures) ? r.failures : []
     items.push({
       key: 'route:' + (r.id || i), level: 'red', title: '路由失败：' + (r.model || '未知模型'),
@@ -410,7 +411,7 @@ function monitorKpiCard(key, item) {
  * 网页版 spendStat(range)：真实花费只认站点自己的账单（siteSpend），不是估算口径。
  * 时间段按钮只改上层状态，不重新拉数据。
  */
-function monitorSpendKpi(data, settings, range, onRange) {
+function monitorSpendKpi(data, settings, range, onRange, opts) {
   var siteSpend = (data && data.siteSpend) || {}
   var site = siteSpend[range] || null
   var siteCount = site ? monitorNum(site.providers) : null
@@ -421,6 +422,25 @@ function monitorSpendKpi(data, settings, range, onRange) {
   var billKnown = range !== 'today' || !!fetchedAt || (monitorNum(site && site.requests) || 0) > 0
   var failedCount = range === 'today' ? monitorFailedRuns(data).length : 0
   var actualCny = hasSite && billKnown ? (monitorNum(site.actual) || 0) * monitorUnitPrice(settings) : null
+
+  // 「未采集」到底为什么没采到，直接说清楚，别让人去猜（0.5 网页版三分支）：
+  // 登录态失效的站最多 → 先给「全部续期」；一个登录态都没有 → 指去站点页登录；
+  // 其余多半是站点没开账单接口。
+  var providers = (opts && opts.providers) || []
+  var expiredCount = 0
+  var tokenCount = 0
+  providers.forEach(function (p) {
+    if (!p || !p.hasAdminToken) return
+    tokenCount += 1
+    if (!p.paused && p.tokenStatus === 'invalid') expiredCount += 1
+  })
+  var reason = ''
+  if (!hasSite) {
+    if (expiredCount > 0) reason = expiredCount + ' 个站点登录态已失效，续上才读得到账单'
+    else if (tokenCount === 0) reason = '还没有站点登录态：先到站点页「账号登录」'
+    else reason = '有站点没开账单接口，读不到就显示未采集'
+  } else if (billKnown) reason = siteCount + ' 个站点账单'
+  else reason = '账单未采集'
 
   var label = '今天'
   MONITOR_SPEND_RANGES.forEach(function (item) { if (item.key === range) label = item.label })
@@ -440,11 +460,7 @@ function monitorSpendKpi(data, settings, range, onRange) {
   }
   var truncated = range === 'today' && !!siteSpend.anyTruncated
   var sub = [
-    !hasSite
-      ? '站点未提供账单接口或令牌无效'
-      : billKnown
-        ? siteCount + ' 个站点账单'
-        : '账单未采集',
+    reason,
     asOf,
     truncated ? '有明细未拉全' : '',
     // 副标在真机只有一行的高度（主题的 .stat .sub{white-space:nowrap} 压过我们的换行覆盖），
@@ -452,20 +468,61 @@ function monitorSpendKpi(data, settings, range, onRange) {
     !billKnown && failedCount > 0 ? failedCount + ' 站采集失败' : '',
   ].filter(function (part) { return !!part }).join(' · ')
 
+  var renewAll = null
+  if (opts && typeof opts.onRenewAll === 'function' && expiredCount > 0 && actualCny === null) {
+    renewAll = h('button', {
+      key: 'renew-all', type: 'button', className: 'ghost tiny',
+      disabled: !!opts.renewing,
+      title: '把登录态失效的站点依次续期一次（刷新令牌优先），再重新采集账单',
+      onClick: function () { opts.onRenewAll() },
+    }, opts.renewing ? '续期中…' : '全部续期')
+  }
+  var note = opts && opts.renewNote
+    ? h('div', { key: 'renew-note', className: 'hint', style: { margin: '2px 0 0' } }, opts.renewNote)
+    : null
+
   return {
     k: [h('span', { key: 'k-em', className: 'k-em' }, '真实花费'), ' · ' + label],
     v: [
       actualCny !== null
         ? h('b', { key: 'amount', className: 'spend-actual' }, monitorPriceText(actualCny))
         : h('b', { key: 'amount', className: 'spend-actual spend-muted' }, hasSite ? '未采集' : '读不到账单'),
+      renewAll,
       h('span', { key: 'range-row', className: 'spend-range-row' }, seg),
-    ],
+      note,
+    ].filter(function (node) { return !!node }),
     sub: sub,
     wrap: true,
     ic: 'receipt',
     tint: 'tint-warn',
-    hint: '站点账单接口读到的真实扣费 | 按「默认充值汇率」换算成人民币 | 只有「今天」会标未拉全的明细 | 采集失败多数是站点 Key 过期，去站点页重新登录',
+    hint: '站点账单接口读到的真实扣费 | 按「默认充值汇率」换算成人民币 | 只有「今天」会标未拉全的明细 | 采集失败多数是站点登录态过期，点「全部续期」或去站点页重新账号登录',
   }
+}
+
+/** 依次续期一批登录态失效的站点（0.5 的「全部续期」）：
+ *  一次只续一个（daemon 写入是串行的），失败的站继续试下一个，最后回一份汇总。
+ *  返回 Promise<{ok, fail, error}>。 */
+function monitorRenewAllExpired(providers) {
+  var list = (providers || []).filter(function (p) {
+    return p && !p.paused && p.hasAdminToken && p.tokenStatus === 'invalid'
+  })
+  var ok = 0
+  var fail = 0
+  var lastError = ''
+  var chain = Promise.resolve()
+  list.forEach(function (p) {
+    chain = chain.then(function () {
+      return writeOp('POST', '/api/providers/' + encodeURIComponent(p.id) + '/renew', {}).then(function (res) {
+        if (res && res.ok) ok += 1
+        else {
+          fail += 1
+          var body = (res && res.body) || {}
+          lastError = errText(body.error) || '续期失败'
+        }
+      })
+    })
+  })
+  return chain.then(function () { return { ok: ok, fail: fail, error: lastError } })
 }
 
 // ── 余额概览（网页版 monitorChartSvg + chartCard 的移植）─────────
@@ -915,11 +972,23 @@ function MonitorFlowCard(props) {
   var body = list.length === 0
     ? h('div', { className: 'empty small' }, h('p', null, '还没有路由记录。经 ManageAPI 网关转发的请求会实时出现在这里。'))
     : h('div', { className: 'monitor-flow-list' }, list.map(function (r, i) {
-        var ok = r.outcome === 'ok'
+        // 0.5 把「断流」拆成两种：ok-cut = 内容已经交付、只是客户端先关了连接（算成功）；
+        // client-aborted = 客户端中途取消；其余才是真断流/失败。
+        var outcome = r.outcome
+        var ok = outcome === 'ok'
+        var cleanCut = outcome === 'ok-cut'
+        var aborted = outcome === 'client-aborted'
+        var badge = ok
+          ? h('span', { className: 'badge ok' }, '成功')
+          : cleanCut
+            ? h('span', { className: 'badge ok', title: '流已经完整交付，是客户端自己先关掉了连接' }, '已交付 · 客户端先关')
+            : aborted
+              ? h('span', { className: 'badge', title: '客户端中途取消，不算站点的问题' }, '取消')
+              : h('span', { className: 'badge danger' }, '断流 · 失败')
         return h('div', { key: r.id || 'route' + i, className: 'monitor-flow-row' },
           h('div', { className: 'monitor-flow-top' },
             h('span', { className: 'monitor-flow-key', title: r.model || '' }, r.model || '未知模型'),
-            h('span', { className: 'badge ' + (ok ? 'ok' : 'danger') }, ok ? '成功' : '失败')),
+            badge),
           h('div', { className: 'monitor-flow-meta' },
             h('span', null, r.chosenProviderName || '未选中站点'),
             h('span', null, monitorMs(monitorNum(r.ttftMs) !== null ? r.ttftMs : r.latencyMs)),
@@ -1394,7 +1463,7 @@ function MonitorGroupPickPane(props) {
                 onClick: function () { setSelected(g.name) },
               },
                 h('input', { type: 'radio', name: 'pick-group-' + providerId, checked: selected === g.name, onChange: function () { setSelected(g.name) } }),
-                h('span', null, g.name || '未指定分组'),
+                h('span', null, h('span', { className: 'group-name', title: g.name || '未指定分组' }, g.name || '未指定分组')),
                 g.isCurrent ? h('span', { className: 'badge ok' }, '当前') : null,
                 h('span', { className: 'grow' }),
                 h('span', { className: 'hint', style: { margin: 0 } }, (g.rate === null || g.rate === undefined ? '÷' : '×' + Number(g.rate).toFixed(2)) + ' · ' + g.modelCount + ' 个模型'))
@@ -1417,25 +1486,27 @@ function MonitorGroupPickPane(props) {
 // ── 站点卡（1:1 照 providersHtml）───────────────────────────────
 
 /**
- * 站点登录态呼吸灯（照抄网页版 loginLightDot）：绿=账号密码登录的令牌且还有效；
- * 黄=填了令牌但不是登录态（手动贴的 / 登录令牌已失效）；红=没填，余额/公告/分组识别全哑。
+ * 站点登录态呼吸灯（照网页版 loginLightDot 0.5 口径）：
+ * 绿 = 有登录态且能自动续期（刷新令牌或账号密码）；红 = 没登录 / 登录态已失效；
+ * 黄 = 有令牌但没法自动续期（只能等它过期后再登录一次）。
  * 颜色语义和网页版完全一致，别在这里另发明一档。
  */
 function monitorLoginDot(p) {
   var cls = ''
   var title = ''
+  var renewable = p.renewable === 'refresh' || p.renewable === 'login'
   if (!p.hasAdminToken) {
     cls = 'red'
-    title = '未填站点令牌：余额、公告、分组识别、用量核对都不可用'
-  } else if (p.adminTokenSource === 'login' && p.tokenStatus !== 'invalid') {
-    cls = 'green'
-    title = '登录态有效：账号密码登录的令牌，过期会自动续期'
+    title = '未登录：余额、公告、分组识别、用量核对都不可用'
   } else if (p.tokenStatus === 'invalid') {
-    cls = 'yellow'
-    title = '令牌已失效：余额、公告、分组识别暂时不可用，请重新登录或填入新令牌'
+    cls = 'red'
+    title = '登录态已失效：余额、公告、分组识别暂时不可用，请重新账号登录'
+  } else if (renewable) {
+    cls = 'green'
+    title = '登录态有效：过期会自动续期'
   } else {
     cls = 'yellow'
-    title = '已填站点令牌（非登录态）：功能可用，但不会自动续期'
+    title = '登录态可用，但不会自动续期'
   }
   return h('span', { className: 'dot login-dot ' + cls, title: title })
 }
@@ -1583,7 +1654,7 @@ function monitorAutoScroll(event) {
 // ── 站点弹窗（照网页版 #prov-modal：卡片只留摘要，细活都进这个弹窗）────
 var MONITOR_MODAL_TITLES = {
   keys: '密钥', rates: '分组倍率', usage: '用量核对',
-  settings: '编辑', token: '站点令牌', login: '账号登录', pick: '应用分组',
+  settings: '编辑', login: '账号登录', pick: '应用分组',
 }
 
 function MonitorSiteModal(props) {
@@ -1612,7 +1683,6 @@ function MonitorSiteModal(props) {
   else if (pane === 'rates') body = h(MonitorRatesPane, { view: view, ctx: ctx })
   else if (pane === 'usage') body = h(MonitorUsagePane, { view: view, ctx: ctx })
   else if (pane === 'settings') body = h(MonitorSiteForm, { view: view, ctx: ctx })
-  else if (pane === 'token') body = h(MonitorTokenForm, { view: view, ctx: ctx })
   else if (pane === 'login') body = h(MonitorLoginForm, { providerId: p.id, name: p.name || p.id, ctx: ctx })
   else if (pane === 'pick') body = h(MonitorGroupPickPane, { providerId: p.id, name: p.name || p.id, ctx: ctx, credentialId: props.credentialId || '' })
 
@@ -1768,9 +1838,7 @@ function MonitorKeysPane(props) {
     h('button', { type: 'button', className: 'primary tiny', disabled: busy, onClick: add },
       busy ? '添加中…' : '添加这把 Key'),
     p.hasAdminToken ? null : h('p', { className: 'hint', style: { marginTop: '8px', lineHeight: 1.7 } },
-      '「令牌」在站点卡片上（不在 Key 上）——它是站点后台的登录凭证，一个后台账号填一次，整站通用。',
-      '获取：登录后台 → F12 → Network → 点任意 /api/v1/ 请求 → 复制 Request Headers 里的 Authorization（去掉 Bearer 前缀）。',
-      '令牌会过期，失效后重新复制。填了令牌后会自动识别这个站是哪一系。'))
+      '还没有站点登录态：余额、公告、分组识别都用不了。点上面的「账号登录」，之后自动续期。'))
 }
 
 /** 分组倍率 pane：站点公布倍率 + 自定义倍率输入 + 全部恢复 */
@@ -1779,11 +1847,20 @@ function MonitorRatesPane(props) {
   var ctx = props.ctx
   var id = view.provider.id
   var stats = monitorGroupStatsOf(ctx.offers || [], id)
+  // 「重新读取」= 从站点重新识别分组（0.5 把原来的「整理分组」并进来了）：
+  // 读回来的分组直接落到这把 Key 上，倍率也会一起填好。
+  var reread = h('button', {
+    type: 'button', className: 'ghost tiny', disabled: ctx.busy !== '',
+    title: '从站点读分组，选你买的那个，倍率自动填到下面所有模型',
+    onClick: function () { ctx.openModal(id, 'pick') },
+  }, '重新读取')
   return h('div', { className: 'prov-detail', 'data-pane': 'rates' },
     h('div', { className: 'prov-groups' },
-      h('div', { className: 'k' }, '改输入框 = 自定义倍率，站点原始值不受影响'),
+      h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
+        h('div', { className: 'k', style: { margin: 0 } }, '改输入框 = 自定义倍率，站点原始值不受影响'),
+        reread),
       stats.length === 0
-        ? h('span', { className: 'hint', style: { margin: 0 } }, '还没同步模型，读不到分组倍率。')
+        ? h('span', { className: 'hint', style: { margin: 0 } }, '还没有读到分组倍率。点「重新读取」从站点读一次，或在下面手动填。')
         : stats.map(function (st) { return monitorGroupRow(st, id, ctx) }),
       h('div', { style: { marginTop: '8px', display: 'flex', gap: '8px' } },
         h('button', {
@@ -2026,105 +2103,6 @@ function MonitorSiteForm(props) {
     h('button', { type: 'button', className: 'primary tiny', disabled: busy, onClick: save }, busy ? '保存中…' : '保存'))
 }
 
-/** 令牌 pane：填/换站点后台令牌（PATCH adminToken → 自动 detect-kind，与网页版一致） */
-function MonitorTokenForm(props) {
-  var view = props.view
-  var ctx = props.ctx
-  var p = view.provider
-  var id = p.id
-  var valuePair = React.useState('')
-  var busyPair = React.useState(false)
-  var errPair = React.useState('')
-  var value = valuePair[0]
-  var busy = busyPair[0]
-
-  function save() {
-    if (busy) return
-    var raw = String(value || '').trim()
-    if (!raw) { errPair[1]('令牌不能为空'); return }
-    errPair[1]('')
-    busyPair[1](true)
-    writeOp('PATCH', '/api/providers/' + encodeURIComponent(id), { adminToken: raw }).then(function (res) {
-      if (!res || res.ok === false) {
-        busyPair[1](false)
-        errPair[1]('保存失败：' + ((res && (res.error || ('HTTP ' + res.status))) || '未知错误'))
-        return null
-      }
-      valuePair[1]('')
-      // 令牌一落库就让 daemon 识别系别：识别不出来时余额/分组倍率还是读不到。
-      return writeOp('POST', '/api/providers/' + encodeURIComponent(id) + '/detect-kind', {}).then(function (kindRes) {
-        busyPair[1](false)
-        var kind = kindRes && kindRes.body && kindRes.body.kind
-        ctx.notify(kind ? '令牌已保存 · 识别为 ' + (KIND_LABEL[kind] || kind) : '令牌已保存')
-        if (typeof ctx.reload === 'function') ctx.reload()
-        return null
-      })
-    }).catch(function (error) {
-      busyPair[1](false)
-      errPair[1]('保存失败：' + ((error && error.message) || String(error)))
-    })
-  }
-
-  return h('div', { className: 'prov-detail', 'data-pane': 'token' },
-    h('h4', null, '站点后台令牌'),
-    h('p', { className: 'dim' },
-      p.hasAdminToken
-        ? '当前已填，尾号 ' + String(p.adminTokenTail || '----') + '。填新的会整串替换。'
-        : '还没填。填上才能读余额、公告、分组倍率和用量。'),
-    monitorField('令牌', h('input', {
-      type: 'password', placeholder: '站点后台 → 设置 → 令牌 / Access Token', value: value, disabled: busy,
-      onChange: function (event) { valuePair[1](event.target.value) },
-      onKeyDown: function (event) { if (event.key === 'Enter') save() },
-    }), '保存后会自动识别站点系别；改完余额和倍率立刻能读到。'),
-    errPair[0] ? h('p', { className: 'hint', style: { color: 'var(--warn, #b45309)' } }, errPair[0]) : null,
-    h('button', { type: 'button', className: 'primary tiny', disabled: busy, onClick: save }, busy ? '保存中…' : '保存令牌'))
-}
-
-/** 整理分组（跨站）：先 dry-run 预览，用户确认后再 apply。
- *  daemon 的 POST /api/groups/repair 默认只预览：返回待迁移的行（分组和所属 Key 不一致）
- *  与同站同模型的重复行；带 `{ apply: true }` 才落库。这里把预览折成一句中文放进确认条，
- *  用户点确认才真的执行——不动数据就不弹确认。 */
-function runGroupsRepair(ctx) {
-  ctx.run('groups-repair', '分组已整理', function () {
-    return writeOp('POST', '/api/groups/repair', {}).then(function (res) {
-      if (!res || !res.ok) return res
-      var report = (res.summary && res.summary.groupsRepair) || {}
-      var moves = Array.isArray(report.moves) ? report.moves : []
-      var dupes = Array.isArray(report.duplicates) ? report.duplicates : []
-      var orphans = Number(report.orphanOffers) || 0
-      if (!moves.length && !dupes.length && !orphans) {
-        ctx.notify('分组都对得上，没有重复行')
-        return { ok: true }
-      }
-      var lines = []
-      if (moves.length) {
-        var byProvider = {}
-        moves.forEach(function (move) {
-          var key = move.provider || move.providerId || '未知站点'
-          byProvider[key] = (byProvider[key] || 0) + 1
-        })
-        lines.push(Object.keys(byProvider).map(function (name) { return name + ' ' + byProvider[name] + ' 条' }).join('、') + ' 的分组和所属 Key 不一致')
-      }
-      if (dupes.length) lines.push(dupes.length + ' 组同站同模型的重复行')
-      if (orphans) lines.push(orphans + ' 条供给没挂 Key')
-      var text = lines.join('；') + '。对齐分组不会改变价格（只把行挪到 Key 所在的分组并合并重复行），确认执行？'
-      if (typeof ctx.askConfirm !== 'function') {
-        ctx.notify(text)
-        return { ok: true }
-      }
-      if (!ctx.askConfirm(text, function () {
-        ctx.run('groups-repair', '分组已整理', function () {
-          return writeOp('POST', '/api/groups/repair', { apply: true })
-        })
-      })) return { ok: true }
-      ctx.run('groups-repair', '分组已整理', function () {
-        return writeOp('POST', '/api/groups/repair', { apply: true })
-      })
-      return { ok: true }
-    })
-  })
-}
-
 function monitorSiteCard(view, ctx) {
   var p = view.provider
   var id = p.id
@@ -2189,12 +2167,6 @@ function monitorSiteCard(view, ctx) {
   else if (limit !== null && limit > 0 && view.cny <= 0) statusNode = h('span', { className: 'badge danger' }, '低于阈值')
   else if (limit !== null && limit > 0 && view.cny <= limit) statusNode = h('span', { className: 'badge warn' }, '低于阈值')
   else statusNode = h('span', { className: 'badge ok' }, '正常')
-
-  var tokenNode = tokenBroken
-    ? h('span', { className: 'badge danger', title: p.tokenStatusMessage || '' }, '已失效')
-    : hasToken
-      ? h('span', { className: 'badge ok', title: '尾号 ' + String(p.adminTokenTail || '----') }, '已填')
-      : h('span', { className: 'badge' }, '未填')
 
   // 分组统计已在函数开头算好（同一份数据，胶囊与倍率弹窗共用）
   var groupStats = groups
@@ -2316,16 +2288,10 @@ function monitorSiteCard(view, ctx) {
           })
         },
       })),
-      // 令牌不再单独占一格：它和续期说明是同一件事（网页版分两处写，用户觉得重复）。
-      // 状态徽章 + 手动填/换按钮都并进下面那一行，跟「自动续期 / 到期时间 / 立即续期」连成一句。
+      // 手填令牌在 0.5 已下线（网页版同口径）：登录态统一走「账号登录 / 导入登录态」，
+      // 由刷新令牌自动续期。这一行只留「自动续期」瓦片：状态徽章 + 续期说明 + 一个动作。
       h('div', { className: 'prov-renew', style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', marginTop: '4px' } },
-        tokenNode,
-        h('button', {
-          type: 'button', className: 'ghost tiny',
-          title: p.adminTokenTail ? '令牌尾号 …' + p.adminTokenTail : '未填站点令牌',
-          onClick: function () { ctx.openModal(id, 'token') },
-        }, hasToken ? '更换' : '填写'),
-        monitorRenewal(p, ctx))),
+        monitorRenewalTile(p, ctx))),
     keyGroups.length ? h('div', { className: 'prov-groups' },
       // 「N 个分组」右边给一个独立的收起/展开小按钮（网页版把「收起/还有 N 个」做成第 7 个胶囊，
       // 用户要的是标题旁的独立按钮，不再挤在胶囊流里）。
@@ -2351,16 +2317,14 @@ function monitorSiteCard(view, ctx) {
             className: 'group-chip' + (chipClass ? ' ' + chipClass : ''),
             title: g.label + (tag && tag.title ? ' · ' + tag.title : ''),
           },
-            h('span', { className: 'chip-name' }, g.name || '未分组'),
+            h('span', { className: 'chip-name group-name', title: g.label || g.name || '未分组' }, g.name || '未分组'),
             tag ? h('span', { className: tag.cls + (tag.tone ? ' ratio-tone ' + tag.tone : '') }, tag.text) : null)
         }),
         expanded && moreGroups > 0 ? h('span', { className: 'group-chip group-more', style: { cursor: 'default' } }, '还有 ' + moreGroups + ' 个') : null)) : null,
     h('div', { className: 'prov-actions' },
       act('login', monitorLoginIcon(14), '账号登录', '用站点后台账号密码登录，自动获取令牌并识别系别', function () { ctx.openModal(id, 'login') }, modalPane === 'login'),
       act('pick', Icon('layers', { size: 14 }), '应用分组', '选你实际买的分组，倍率立刻落到这把 Key 的模型上', function () { ctx.openModal(id, 'pick') }, modalPane === 'pick'),
-      // 整理分组：把「行上的分组」对齐到「Key 上的分组」，并合并同站同模型的重复行。
-      // 这是一个跨站动作（daemon 一次整理全部站点），所以不能走 actPost（它只发一个站）。
-      act('repair', Icon('columns', { size: 14 }), '整理分组', '预览后把供给的分组对齐到 Key，并合并同站同模型的重复行', function () { runGroupsRepair(ctx) }),
+      // 「整理分组」在 0.5 下线（网页版同口径：改成在分组倍率窗格里点「重新读取」）。
       // 一键同步 = daemon 0.4 的完整同步六阶段（站点自述/价目表/令牌/模型/落价/余额）。
       // 没有后台令牌的站会跳过令牌阶段，其余照跑——它本来就拿不到那块数据。超时给足 120s：
       // 六阶段里要连站点拉 channels/广场，比只拉模型列表慢一个量级。
@@ -2379,45 +2343,69 @@ function monitorSiteCard(view, ctx) {
       }, monitorDownloadIcon(14), '导出配置')))
 }
 
-/** 站点卡上的登录态续期说明（1:1 照网页版 renewalLine）：
- *  令牌从哪来、什么时候过期、能不能自动续，以及「立即续期」。
- *  网页版把它放在三格 tiles 之后（.prov-renew），插件同样。 */
-function monitorRenewal(p, ctx) {
-  if (!p.hasAdminToken) {
-    return [h('span', { className: 'hint', style: { margin: 0 } }, '还没有站点令牌：余额、公告、分组识别暂时用不了')]
+/** 站点卡上的「自动续期」瓦片（照网页版 renewalTile，0.5 口径）：
+ *  一条徽章（未登录 / 已过期 / 自动 / 不续期）+ 一句「会不会自动续、怎么续」+ 一个动作。
+ *  手填令牌的入口已经下线：没登录态时动作是「账号登录」（登录后自动续期），
+ *  有令牌时动作是「立即续期」。 */
+function monitorRenewalTile(p, ctx) {
+  var hasToken = Boolean(p.hasAdminToken)
+  var broken = p.tokenStatus === 'invalid'
+  var renewable = p.renewable === 'refresh' || p.renewable === 'login'
+  var badge = !hasToken
+    ? h('span', { className: 'badge' }, '未登录')
+    : broken
+      ? h('span', { className: 'badge danger', title: p.tokenStatusMessage || '' }, '已过期')
+      : renewable
+        ? h('span', { className: 'badge ok' }, '自动')
+        : h('span', { className: 'badge' }, '不续期')
+  var hint
+  if (!hasToken) {
+    hint = '用站点后台账号登录一次，之后自动续期'
+  } else if (broken) {
+    hint = '登录态已失效：用站点后台账号登录，重新读取令牌'
+  } else if (p.renewable === 'refresh') {
+    hint = '会自动续期：快到期时用刷新令牌换新的，不用你管'
+  } else if (p.renewable === 'login') {
+    hint = '会自动续期：过期时用账号密码重新登录'
+  } else {
+    hint = '这个站没法自动续期，过期后重新账号登录一次'
   }
-  var mode = p.renewable === 'refresh'
-    ? '自动续期：刷新令牌（不打扰你）'
-    : p.renewable === 'login'
-      ? '自动续期：账号密码'
-      : '不会自动续期（手动令牌）'
+  // 到期只显示短日期（MM-DD）：这一行已经够挤了，具体时间放悬浮
   var expires = ''
-  if (p.adminTokenExpiresAt) {
+  var expiresTitle = ''
+  if (hasToken && p.adminTokenExpiresAt && !broken) {
     var ms = Date.parse(p.adminTokenExpiresAt) - Date.now()
-    if (isFinite(ms)) {
-      var days = Math.floor(ms / 86400000)
-      var hours = Math.max(0, Math.floor(ms / 3600000))
-      expires = ms <= 0 ? '令牌已过期' : days >= 1 ? '令牌 ' + days + ' 天后过期' : '令牌 ' + hours + ' 小时后过期'
+    if (isFinite(ms) && ms > 0) {
+      var d = new Date(p.adminTokenExpiresAt)
+      expires = ('0' + (d.getMonth() + 1)).slice(-2) + '-' + ('0' + d.getDate()).slice(-2)
+      expiresTitle = '到期 ' + monitorShortAt(p.adminTokenExpiresAt)
     }
   }
   var nodes = [
-    h('span', { className: 'hint', style: { margin: 0 } },
-      mode,
-      expires ? ' · ' + expires : null,
-      p.tokenRenewError
-        ? h('span', { style: { color: 'var(--warn)' } }, ' · ' + String(p.tokenRenewError).slice(0, 80))
-        : null),
+    h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
+      h('div', { className: 'k', title: '登录态能不能自动续期：能自动续的站，余额、公告、分组识别会一直可用' }, '自动续期'),
+      badge,
+      expires ? h('span', { className: 'hint', style: { margin: 0 }, title: expiresTitle }, '到期 ' + expires) : null,
+      broken || !hasToken
+        ? h('button', {
+            type: 'button', className: 'ghost tiny', disabled: String(ctx.busy || '').indexOf(p.id) >= 0,
+            title: '用站点后台账号登录，自动获取并续期令牌',
+            onClick: function () { ctx.openModal(p.id, 'login') },
+          }, '账号登录')
+        : h('button', {
+            type: 'button', className: 'ghost tiny', disabled: String(ctx.busy || '').indexOf(p.id) >= 0,
+            title: '立刻续期一次',
+            onClick: function () {
+              ctx.run('renew:' + p.id, '令牌已续期', function () {
+                return writeOp('POST', '/api/providers/' + encodeURIComponent(p.id) + '/renew', {})
+              })
+            },
+          }, '立即续期')),
+    h('div', { className: 'hint', style: { margin: 0 }, title: hint }, hint),
+    p.tokenRenewError
+      ? h('div', { className: 'hint', style: { margin: 0, color: 'var(--warn)' } }, String(p.tokenRenewError).slice(0, 40))
+      : null,
   ]
-  if (p.renewable) {
-    nodes.push(h('button', {
-      type: 'button', className: 'ghost tiny', title: '立刻刷新一次令牌',
-      onClick: function () {
-        ctx.run('renew:' + p.id, '令牌已续期', function () {
-          return writeOp('POST', '/api/providers/' + encodeURIComponent(p.id) + '/renew', {})
-        })
-      },
-    }, '立即续期'))
-  }
   return nodes
 }
 
@@ -2771,7 +2759,7 @@ function MonitorView(props) {
       setLoadError((error && error.message) || String(error))
     })
     return function () { alive = false }
-  }, [days, reloadTick])
+  }, [days, reloadTick, props.refreshSeq])
 
   var views = React.useMemo(function () { return monitorBuildViews(state) }, [state])
   var alerts = React.useMemo(function () { return monitorBuildAlerts(state, views) }, [state, views])

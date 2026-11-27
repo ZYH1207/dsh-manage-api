@@ -164,7 +164,7 @@ function pricingCacheHitTitle(row) {
   if (typeof row.cacheHitRaw === 'number') parts.push('原始命中率 ' + Math.round(row.cacheHitRaw * 100) + '%')
   if (row.cacheHitWarmSamples) parts.push(row.cacheHitWarmSamples + ' 单有效样本')
   if (row.cacheHitColdSamples) parts.push('剔除冷启动 ' + row.cacheHitColdSamples + ' 单')
-  if (row.cacheHitLowConfidence) parts.push('样本偏少，已向全局中位收缩，别当精确值')
+  if (row.cacheHitLowConfidence) parts.push('样本偏少，已向全局水平收缩，别当精确值')
   if (row.cacheHitSource === 'actual' && !parts.length) parts.push('按逐单记账加权算出的实际命中率')
   return parts.join(' · ')
 }
@@ -191,7 +191,7 @@ function pricingRowElement(row, ctx) {
           className: 'badge ' + pricingGroupChipClass(ctx.offers, row.providerId, row.group),
           title: '这个分组来自该行所属的 Key；同一个模型要挂到另一档套餐，就在站点页给那个分组加一把 Key',
         },
-        row.group,
+        h('span', { className: 'group-name', title: row.group }, row.group),
       )
     : h('span', { style: { color: 'var(--faint)' }, title: '该行的 Key 没有分组' }, '默认')
 
@@ -388,7 +388,7 @@ function pricingUnpricedBlock(unpriced, ctx) {
                   ? h(
                       'span',
                       { className: 'badge ' + pricingGroupChipClass(ctx.offers, offer.providerId, offer.group) },
-                      offer.group,
+                      h('span', { className: 'group-name', title: offer.group }, offer.group),
                     )
                   : null,
               ),

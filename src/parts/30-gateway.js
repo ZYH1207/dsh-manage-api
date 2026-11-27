@@ -440,7 +440,11 @@
       var routing = Array.isArray(state.routing) ? state.routing : []
       var offers = Array.isArray(state.offers) ? state.offers : []
       var okCount = 0
-      for (var i = 0; i < routing.length; i++) if (routing[i] && routing[i].outcome === 'ok') okCount++
+      // ok-cut 也算成功：流已经完整交付，只是客户端自己先关了连接（0.5 口径）
+      for (var i = 0; i < routing.length; i++) {
+        var oc = routing[i] && routing[i].outcome
+        if (oc === 'ok' || oc === 'ok-cut') okCount++
+      }
 
       // 最近请求：去掉 Key 列，只留「哪个模型 → 选中哪个站点 / 分组」以及 token、耗时、结果。
       // token 口径：daemon 存的是 OpenAI 字段（prompt_tokens / completion_tokens / total_tokens），
@@ -467,7 +471,7 @@
        * 结果格：失败要说清是「谁」失败、为什么失败、试了哪几家。
        * 2026-11 之前这里只有一个「失败」按钮，用户只能去 daemon 控制台捞日志。
        */
-      function gatewayOutcomeCell(row, ok) {
+      function gatewayOutcomeCell(row) {
         var fails = Array.isArray(row.failures) ? row.failures : []
         var lines = fails.map(function (f) {
           var who = f.providerName || '站点'
@@ -481,8 +485,17 @@
           : row.note
             ? String(row.note)
             : '这条日志是旧版本记的，没有失败原因'
-        var badge = h(Badge, { tone: ok ? 'ok' : 'danger' }, ok ? '成功' : '失败')
-        if (ok) return badge
+        var outcome = row.outcome
+        var ok = outcome === 'ok'
+        // 0.5 把断流拆开了：ok-cut = 流已交付、客户端先关（算成功）；client-aborted = 客户端取消
+        if (ok) return h(Badge, { tone: 'ok' }, '成功')
+        if (outcome === 'ok-cut') {
+          return h(Badge, { tone: 'ok', title: '流已经完整交付，是客户端自己先关掉了连接' }, '已交付 · 客户端先关')
+        }
+        if (outcome === 'client-aborted') {
+          return h(Badge, { title: '客户端中途取消，不算站点的问题' }, '取消')
+        }
+        var badge = h(Badge, { tone: 'danger' }, '失败')
         var reason = null
         if (row.failKind === 'request-scoped' && row.note) {
           reason = h('div', { className: 'hint', style: { margin: '2px 0 0', color: 'var(--warn)' } }, '请求本身被拦下：' + String(row.note).slice(0, 80))
@@ -534,7 +547,6 @@
               h('span', { className: 'gw-pick-sep' }, '/'),
               gatewayGroupChip(offers, row.chosenProviderId, row.chosenGroup))
           : h('span', { className: 'vchip vchip-free' }, row.pool === 'free' ? '免费通道' : '未选中')
-        var ok = row.outcome === 'ok'
         logRows.push({
           cells: [
             { cls: 'mono dim', node: gatewayDateTime(row.ts) },
@@ -544,7 +556,7 @@
             { num: true, node: String(row.attempts == null ? 1 : row.attempts) },
             { num: true, node: row.ttftMs == null ? '—' : Math.round(row.ttftMs) + 'ms' },
             { num: true, node: row.latencyMs == null ? '—' : (row.latencyMs / 1000).toFixed(1) + 's' },
-            gatewayOutcomeCell(row, ok),
+            gatewayOutcomeCell(row),
           ],
         })
       }
