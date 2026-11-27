@@ -372,7 +372,7 @@
         var fp = typeof score.fingerprintRate === 'number' ? Math.round(score.fingerprintRate * 100) + '%' : '—'
         var ttft = typeof score.ttftMs === 'number' ? Math.round(score.ttftMs) + 'ms' : '—'
         var group = offer.group
-          ? h('span', { className: 'gtag vchip-free' }, offer.group)
+          ? h('span', { className: 'gtag vchip-free group-name', title: offer.group }, offer.group)
           : h('span', { style: { color: 'var(--faint)' } }, '默认')
         var status = row.gate
           ? h(Badge, { tone: 'warn', title: row.gate.why || row.gate.label }, row.gate.label)

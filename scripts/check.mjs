@@ -2258,6 +2258,42 @@ try {
   fail('三页骨架对齐', String(err && err.message ? err.message : err))
 }
 
+// ── 站点卡瓦片细节按网页端 0.5 收口（2026-11-27 反馈：阈值双 ¥ / 续期说明太长 / 分组没倍率 / 名字不截断）
+try {
+  const monA = await readFile(join(root, 'src/parts/10-monitor.js'), 'utf8')
+  const shellA = await readFile(join(root, 'lib', 'client.js'), 'utf8')
+  const gwA = await readFile(join(root, 'src/parts/30-gateway.js'), 'utf8')
+
+  const currencyOk = /monitorMoney\(limit\) \+ ' · '/.test(monA) && !/'¥' \+ monitorMoney/.test(monA)
+  if (currencyOk) ok('阈值瓦片只出现一次币种符号（monitorMoney 已经含 priceSym）')
+  else fail('阈值瓦片币种', '阈值前面又手写了一个 ¥，瓦片里会显示 ¥¥10.00')
+
+  const renewOk =
+    /className: 'k', title: hint/.test(monA) &&
+    /className: 'of'/.test(monA) &&
+    !/className: 'hint'[\s\S]{0,90}?title: hint/.test(monA) &&
+    /String\(p\.tokenRenewError\)\.slice\(0, 16\)/.test(monA)
+  if (renewOk) ok('自动续期瓦片只留徽章 + 到期日 + 一个按钮，续期说明只进 k 的 title')
+  else fail('自动续期瓦片', '续期说明又渲染成一整句话，瓦片会被撑成两行')
+
+  const tagOk =
+    /function monitorGroupChipTag/.test(monA) &&
+    /monitorGroupChipTag\(chipOffers, g\)/.test(monA) &&
+    !/g\.tag \|\| null/.test(monA)
+  if (tagOk) ok('分组胶囊带倍率标签（混合 / ×N / 免费 / 手填价 / 未落价）')
+  else fail('分组胶囊倍率', '倍率标签还在等 g.tag，是一段永远不渲染的死代码')
+
+  const truncOk =
+    /\.ma-root \.group-name,\.ma-root \.group-chip \.chip-name,\.ma-root \.gtag\{/.test(shellA) &&
+    /--gn-max,150px\)!important/.test(shellA) &&
+    /chip-name group-name/.test(monA) &&
+    /className: 'group-name'/.test(gwA)
+  if (truncOk) ok('分组名全局截断（统一 .group-name，容器只给 --gn-max）')
+  else fail('分组名截断', '全局 .group-name 规则没进壳的 EXTRA_CSS，或网关页还直接吐裸文字')
+} catch (err) {
+  fail('站点卡瓦片细节', String(err && err.message ? err.message : err))
+}
+
 // ── 站点/登录/决策侧重/分组配色按网页版重排（2026-11-26）──────────────
 try {
   const monSrc6 = await readFile(join(root, 'src/parts/10-monitor.js'), 'utf8')

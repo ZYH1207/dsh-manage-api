@@ -70,7 +70,8 @@
         list.push(offer)
       }
       var chipClass = typeof monitorGroupChipClass === 'function' ? monitorGroupChipClass(list) : ''
-      return h('span', { className: 'vchip ' + (chipClass || '') , title: group || '' }, group || '默认')
+      return h('span', { className: 'vchip ' + (chipClass || ''), title: group || '' },
+        h('span', { className: 'group-name' }, group || '默认'))
     }
 
     /**

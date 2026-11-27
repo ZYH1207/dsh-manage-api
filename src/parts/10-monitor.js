@@ -1581,6 +1581,45 @@ function monitorRatioTone(rate) {
   return ''
 }
 
+/**
+ * 胶囊右侧的倍率标签（1:1 照网页版 groupChipTag）：
+ * 同一分组的多条供给倍率不一致就写「混合」；没有倍率时按价格形态分「免费 / 手填价 / 未落价」；
+ * 有倍率就写 ×N 并按加价幅度上色。标签永远不参与截断（CSS 只截 .chip-name 那一层）。
+ */
+function monitorGroupChipTag(groupOffers, group) {
+  var rows = Array.isArray(groupOffers) ? groupOffers : []
+  if (rows.length > 0) {
+    var seen = {}
+    var keys = []
+    for (var i = 0; i < rows.length; i += 1) {
+      var raw = rows[i] && rows[i].ratio
+      var k = (raw === null || raw === undefined) ? '' : String(raw)
+      if (!seen[k]) { seen[k] = 1; keys.push(k) }
+    }
+    if (keys.length > 1) return h('span', { className: 'chip-note' }, '混合')
+    var only = keys[0] || ''
+    if (only === '') {
+      var allFree = true
+      var hasPrice = false
+      for (var j = 0; j < rows.length; j += 1) {
+        var o = rows[j] || {}
+        if (Number(o.inPrice) !== 0 || Number(o.outPrice) !== 0) allFree = false
+        if (o.inPrice !== null && o.inPrice !== undefined) hasPrice = true
+      }
+      if (allFree) return h('span', { className: 'ratio-tone', title: '免费' }, '×0')
+      if (hasPrice) return h('span', { className: 'chip-note' }, '手填价')
+      return h('span', { className: 'chip-note', title: '这个分组下的供给还没落价' }, '未落价')
+    }
+    return h('span', { className: 'ratio-tone ' + monitorRatioTone(only) }, '×' + only)
+  }
+  // 供给还没拉回来时退回站点公布/Key 自带的倍率，总比什么都不显示强
+  var rate = group && group.ratio
+  if (rate !== null && rate !== undefined && isFinite(Number(rate))) {
+    return h('span', { className: 'ratio-tone ' + monitorRatioTone(rate), title: '站点给这个分组公布的倍率' }, '×' + rate)
+  }
+  return null
+}
+
 /** 分组倍率统计：从本站供给聚合（数量 / 统一倍率 / 混合 / 站点值 / 自定义 / 胶囊色） */
 function monitorGroupStatsOf(offers, providerId) {
   var list = Array.isArray(offers) ? offers : []
@@ -2341,7 +2380,7 @@ function monitorSiteCard(view, ctx) {
     h('div', { className: 'prov-tiles prov-tiles--3' },
       h('div', null, h('div', { className: 'k' }, '阈值 · 状态'),
         h('b', null,
-          limit !== null && limit > 0 ? h('span', { className: 'hint', style: { margin: '0 4px 0 0' } }, '¥' + monitorMoney(limit) + ' · ') : null,
+          limit !== null && limit > 0 ? h('span', { className: 'hint', style: { margin: '0 4px 0 0' } }, monitorMoney(limit) + ' · ') : null,
           statusNode)),
       h('div', null, h('div', { className: 'k' }, '充值汇率'), h('input', {
         className: 'unit-price', type: 'number', step: '0.0001', min: '0',
@@ -2383,14 +2422,20 @@ function monitorSiteCard(view, ctx) {
               (o.providerId === p.id || (!o.providerId && (view.groups || []).some(function (r) { return r.label === g.name })))
           })
           var chipClass = monitorGroupChipClass(chipOffers)
-          var tag = g.tag || null
+          var tag = monitorGroupChipTag(chipOffers, g)
           return h('span', {
             key: 'grp' + g.key,
             className: 'group-chip' + (chipClass ? ' ' + chipClass : ''),
-            title: g.label + (tag && tag.title ? ' · ' + tag.title : ''),
+            title: g.name || '未分组',
           },
-            h('span', { className: 'chip-name group-name', title: g.label || g.name || '未分组' }, g.name || '未分组'),
-            tag ? h('span', { className: tag.cls + (tag.tone ? ' ratio-tone ' + tag.tone : '') }, tag.text) : null)
+            h('span', {
+              className: 'chip-name group-name',
+              title: g.label || g.name || '未分组',
+              // CSS 里 .chip-name 已经写了截断（--gn-max:112px），这里再写一遍内联兜底：
+              // 宿主注入的主题偶尔会被面板自己的样式盖掉，名字撑满整行比不显示更难看。
+              style: { display: 'inline-block', verticalAlign: 'bottom', maxWidth: '112px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+            }, g.name || '未分组'),
+            tag)
         }),
         expanded && moreGroups > 0 ? h('span', { className: 'group-chip group-more', style: { cursor: 'default' } }, '还有 ' + moreGroups + ' 个') : null)) : null,
     h('div', { className: 'prov-actions' },
@@ -2446,30 +2491,36 @@ function monitorRenewalTile(p, ctx) {
   } else {
     hint = '这个站没法自动续期，过期后重新账号登录一次'
   }
-  // 到期只显示短日期（MM-DD）：这一行已经够挤了，具体时间放悬浮
+  // 到期只显示短日期（MM-DD）；具体时间与「怎么续的」都放悬浮，瓦片里只留徽章 + 日期 + 一个按钮
   var expires = ''
   var expiresTitle = ''
-  if (hasToken && p.adminTokenExpiresAt && !broken) {
+  if (hasToken && !broken && p.adminTokenExpiresAt) {
     var ms = Date.parse(p.adminTokenExpiresAt) - Date.now()
-    if (isFinite(ms) && ms > 0) {
-      var d = new Date(p.adminTokenExpiresAt)
-      expires = ('0' + (d.getMonth() + 1)).slice(-2) + '-' + ('0' + d.getDate()).slice(-2)
+    if (isFinite(ms)) {
+      expires = ms <= 0
+        ? '已过期'
+        : (function () {
+            var d = new Date(p.adminTokenExpiresAt)
+            return ('0' + (d.getMonth() + 1)).slice(-2) + '-' + ('0' + d.getDate()).slice(-2)
+          })()
       expiresTitle = '到期 ' + monitorShortAt(p.adminTokenExpiresAt)
     }
   }
+  var busyHere = String(ctx.busy || '').indexOf(p.id) >= 0
   var nodes = [
+    h('div', { className: 'k', title: hint }, '自动续期'),
     h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
-      h('div', { className: 'k', title: '登录态能不能自动续期：能自动续的站，余额、公告、分组识别会一直可用' }, '自动续期'),
-      badge,
-      expires ? h('span', { className: 'hint', style: { margin: 0 }, title: expiresTitle }, '到期 ' + expires) : null,
+      h('b', null,
+        badge,
+        expires ? h('span', { className: 'of', style: { marginLeft: '4px' }, title: expiresTitle }, expires) : null),
       broken || !hasToken
         ? h('button', {
-            type: 'button', className: 'ghost tiny', disabled: String(ctx.busy || '').indexOf(p.id) >= 0,
+            type: 'button', className: 'ghost tiny', disabled: busyHere,
             title: '用站点后台账号登录，自动获取并续期令牌',
             onClick: function () { ctx.openModal(p.id, 'login') },
           }, '账号登录')
         : h('button', {
-            type: 'button', className: 'ghost tiny', disabled: String(ctx.busy || '').indexOf(p.id) >= 0,
+            type: 'button', className: 'ghost tiny', disabled: busyHere,
             title: '立刻续期一次',
             onClick: function () {
               ctx.run('renew:' + p.id, '令牌已续期', function () {
@@ -2477,9 +2528,8 @@ function monitorRenewalTile(p, ctx) {
               })
             },
           }, '立即续期')),
-    h('div', { className: 'hint', style: { margin: 0 }, title: hint }, hint),
     p.tokenRenewError
-      ? h('div', { className: 'hint', style: { margin: 0, color: 'var(--warn)' } }, String(p.tokenRenewError).slice(0, 40))
+      ? h('div', { className: 'hint', style: { margin: 0, color: 'var(--warn)' }, title: String(p.tokenRenewError) }, String(p.tokenRenewError).slice(0, 16))
       : null,
   ]
   return nodes
