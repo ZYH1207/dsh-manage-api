@@ -83,7 +83,7 @@ const ctx = {
   askOk: noop,
 }
 
-const flatten = (node, out = { text: [], chips: [], names: [] }) => {
+const flatten = (node, out = { text: [], chips: [], names: [], dots: [] }) => {
   const walk = (n) => {
     if (n === null || n === undefined || n === false || n === true) return
     if (typeof n === 'string' || typeof n === 'number') return void out.text.push(String(n))
@@ -93,6 +93,7 @@ const flatten = (node, out = { text: [], chips: [], names: [] }) => {
       const cls = String(n.props.className || '')
       if (cls.includes('group-chip')) out.chips.push(n)
       if (cls.includes('group-name')) out.names.push(n)
+      if (cls.includes('login-dot')) out.dots.push(cls)
       if (n.props.children !== undefined) walk(n.props.children)
     }
   }
@@ -120,6 +121,23 @@ for (const view of views.slice(0, 3)) {
   console.log('  续期说明可见长句：' + (/(会自动续期|没法自动续期|登录态)/.test(text) ? '✗ 有' : '✓ 没有'))
   console.log('  分组胶囊：' + (chipText.length ? chipText.join(' | ') : '（没有分组）') + ' → 倍率标签 ' + (tagOk ? '✓' : '✗'))
   console.log('  分组名截断：' + (flat.names.length === 0 ? '（没有分组名）' : nameOk ? '✓' : '✗'))
-  console.log('  文本：' + text.slice(0, 460))
+  const dotCls = flat.dots[0] || ''
+  const dotOk = /login-dot (red|green|yellow)/.test(dotCls) && !/grey/.test(dotCls)
+  if (!dotOk) bad += 1
+  console.log('  状态灯：' + (dotCls || '（缺）') + ' → 三色档 ' + (dotOk ? '✓' : '✗'))
+  console.log('  文本：' + text.slice(0, 420))
 }
+
+// 暂停站：灰灯且不起呼吸（用户 2026-11-30：暂停站状态灯变灰）
+const pausedView = Object.assign({}, views[0], {
+  provider: Object.assign({}, views[0].provider, { paused: true }),
+})
+const pausedFlat = flatten(siteCard(pausedView, ctx))
+const pausedDot = pausedFlat.dots[0] || ''
+const greyOk =
+  /login-dot grey/.test(pausedDot) && /login-dot\.grey\{animation:none/.test(source)
+if (!greyOk) bad += 1
+console.log('\n— 暂停站（' + (pausedView.provider.name || pausedView.provider.id) + '）')
+console.log('  状态灯：' + (pausedDot || '（缺）') + ' → 灰灯且不呼吸 ' + (greyOk ? '✓' : '✗'))
+
 process.exit(bad > 0 ? 1 : 0)

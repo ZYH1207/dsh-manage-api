@@ -1672,10 +1672,12 @@ try {
   const monitorSrc = await readFile(join(root, 'src/parts/10-monitor.js'), 'utf8')
 
   // 呼吸灯：四档状态灯照抄网页版 loginLightDot（顺序也一致：未登录 → 已失效 → 能自续 → 其余）
+  // 另加一档「暂停」：灰灯、不起呼吸——暂停站不采集也不参与选站，此刻的登录态没有意义。
   const dotBody = monitorSrc.slice(
     monitorSrc.indexOf('function monitorLoginDot('),
-    monitorSrc.indexOf('function monitorLoginDot(') + 900
+    monitorSrc.indexOf('function monitorLoginDot(') + 1100
   )
+  const clientSrcDot = await readFile(join(root, 'lib', 'client.js'), 'utf8')
   const dotOk =
     !!dotBody &&
     /!p\.hasAdminToken/.test(dotBody) &&
@@ -1686,14 +1688,20 @@ try {
     /cls = 'yellow'/.test(dotBody) &&
     /未登录：余额、公告、分组识别、用量核对都不可用/.test(dotBody) &&
     /登录态已失效：余额、公告、分组识别暂时不可用，请重新账号登录/.test(dotBody) &&
+    // 暂停 必须判在最前：灰灯优先于任何登录态分支。
+    /if \(p\.paused\)/.test(dotBody) &&
+    dotBody.indexOf('p.paused') < dotBody.indexOf('!p.hasAdminToken') &&
+    /dot login-dot grey/.test(dotBody) &&
+    /\.dot\.grey\{background:var\(--faint\)\}/.test(clientSrcDot) &&
+    /login-dot\.grey\{animation:none/.test(clientSrcDot) &&
     // 未登录 必须判在 invalid 之前：没有令牌的站 tokenStatus 可能还留着上一次的 invalid，
     // 先判 invalid 就会把「从没登录过」说成「已失效」。
     dotBody.indexOf('!p.hasAdminToken') < dotBody.indexOf("tokenStatus === 'invalid'") &&
     /dot login-dot /.test(dotBody)
   if (dotOk) {
-    ok('站点卡头部是四档呼吸灯 — 未登录 / 已失效 / 能自动续 / 不能自动续各一色，判序和文案都同网页端')
+    ok('站点卡头部是四档呼吸灯（另加暂停灰灯，优先且不呼吸）— 判序和文案都同网页端')
   } else {
-    fail('呼吸灯', '缺 monitorLoginDot / login-dot class，四档判据或文案与网页端 loginLightDot 不一致')
+    fail('呼吸灯', '缺 monitorLoginDot / login-dot class，四档判据、暂停灰灯或文案与网页端 loginLightDot 不一致')
   }
 
   // 排序：手柄拖动取代 ↑↓，落库走整份 ids

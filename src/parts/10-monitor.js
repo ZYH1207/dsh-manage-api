@@ -1494,6 +1494,11 @@ function MonitorGroupPickPane(props) {
 function monitorLoginDot(p) {
   var cls = ''
   var title = ''
+  // 暂停的站不参与选站、也不采集账单，此刻的登录态没有意义：灰灯常亮，不参与呼吸动画，
+  // 否则灰灯一闪一闪，看起来像在报告某种实时状态。
+  if (p.paused) {
+    return h('span', { className: 'dot login-dot grey', title: '站点已暂停：不参与选站，也不采集账单' })
+  }
   var renewable = p.renewable === 'refresh' || p.renewable === 'login'
   if (!p.hasAdminToken) {
     cls = 'red'
