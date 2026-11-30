@@ -1671,11 +1671,29 @@ console.log('\n[3k/4] 站点卡与网页端对齐（弹窗 / 呼吸灯 / 拖动 
 try {
   const monitorSrc = await readFile(join(root, 'src/parts/10-monitor.js'), 'utf8')
 
-  // 呼吸灯：四档状态灯照抄网页版 loginLightDot
-  if (/function monitorLoginDot\(/.test(monitorSrc) && /dot login-dot /.test(monitorSrc)) {
-    ok('站点卡头部是四档呼吸灯 — 未填 / 登录态 / 已失效 / 非登录态各一色，和网页端同款')
+  // 呼吸灯：四档状态灯照抄网页版 loginLightDot（顺序也一致：未登录 → 已失效 → 能自续 → 其余）
+  const dotBody = monitorSrc.slice(
+    monitorSrc.indexOf('function monitorLoginDot('),
+    monitorSrc.indexOf('function monitorLoginDot(') + 900
+  )
+  const dotOk =
+    !!dotBody &&
+    /!p\.hasAdminToken/.test(dotBody) &&
+    /cls = 'red'/.test(dotBody) &&
+    /p\.tokenStatus === 'invalid'/.test(dotBody) &&
+    /p\.renewable === 'refresh' \|\| p\.renewable === 'login'/.test(dotBody) &&
+    /cls = 'green'/.test(dotBody) &&
+    /cls = 'yellow'/.test(dotBody) &&
+    /未登录：余额、公告、分组识别、用量核对都不可用/.test(dotBody) &&
+    /登录态已失效：余额、公告、分组识别暂时不可用，请重新账号登录/.test(dotBody) &&
+    // 未登录 必须判在 invalid 之前：没有令牌的站 tokenStatus 可能还留着上一次的 invalid，
+    // 先判 invalid 就会把「从没登录过」说成「已失效」。
+    dotBody.indexOf('!p.hasAdminToken') < dotBody.indexOf("tokenStatus === 'invalid'") &&
+    /dot login-dot /.test(dotBody)
+  if (dotOk) {
+    ok('站点卡头部是四档呼吸灯 — 未登录 / 已失效 / 能自动续 / 不能自动续各一色，判序和文案都同网页端')
   } else {
-    fail('呼吸灯', '缺 monitorLoginDot 或 login-dot class')
+    fail('呼吸灯', '缺 monitorLoginDot / login-dot class，四档判据或文案与网页端 loginLightDot 不一致')
   }
 
   // 排序：手柄拖动取代 ↑↓，落库走整份 ids
@@ -2076,13 +2094,15 @@ try {
   else fail('卡片右上按钮', '还是 26px 宽命中区，或没有 2px 间距')
 
   // 名字按内容占位（flex:0 1 auto）而不是抢满整行：这样「打开站点」外链紧贴名字右侧，
-  // 不会飘到卡片中间（用户：按钮为什么没贴着站点名）。同时保留 4.2em 下限 + 320px 上限自己省略，
-  // 徽标太多时仍先裁徽标，绝不把名字缩成一个字。
+  // 不会飘到卡片中间（用户：按钮为什么没贴着站点名）。也不给 min-width 下限——
+  // 2026-11-30 用户又指「秋」这类短名字后面会空出 4.2em 的死区，图标像停在半空。
+  // 徽标 flex:none 不参与让位，真放不下时只裁名字（theme 里有 ellipsis），与网页版一致。
   const nameOk =
     /\.prov-id\{flex:1 1 auto;min-width:0;overflow:hidden/.test(clientSrc2) &&
-    /\.prov-id b\{flex:0 1 auto;min-width:4\.2em;max-width:320px\}/.test(clientSrc2)
-  if (nameOk) ok('站点名按内容占位 + 4.2em 下限：外链紧贴名字，放不下时先裁徽标')
-  else fail('站点名优先级', '名字还是抢满整行（外链飘走），或没有最小宽度下限')
+    /\.prov-id b\{flex:0 1 auto;max-width:320px\}/.test(clientSrc2) &&
+    !/\.prov-id b\{flex:0 1 auto;min-width/.test(clientSrc2)
+  if (nameOk) ok('站点名按内容占位：外链紧贴名字，短名字不再留 4.2em 死区')
+  else fail('站点名优先级', '名字抢满整行（外链飘走），或还留着 min-width 让短名字后面空一块')
 
   // 徽标不许抢空间，并且缩一点，347px 的卡上才放得下「类型 + 免费 N + 已暂停」三枚。
   const badgeOk =
@@ -2317,7 +2337,8 @@ try {
   const clientSrc6 = await readFile(join(root, 'lib', 'client.js'), 'utf8')
 
   const nameOk =
-    /flex:0 1 auto;min-width:4\.2em;max-width:320px/.test(clientSrc6) &&
+    /flex:0 1 auto;max-width:320px/.test(clientSrc6) &&
+    !/flex:0 1 auto;min-width:4\.2em/.test(clientSrc6) &&
     /className: 'prov-tiles prov-tiles--3'/.test(monSrc6) &&
     !/className: 'prov-tiles prov-tiles--2'/.test(monSrc6) &&
     !/className: 'prov-renew'/.test(monSrc6)
