@@ -79,7 +79,13 @@ export function selectCandidates({
       ) ||
       credentials.find((c) => c.providerId === offer.providerId)
     const profile = profileOf(offer)
-    const cost = offerCost(offer, settings, benchmarks, profile || {})
+    // 两套成本口径：
+    //   保守 = 假设这次请求完全没命中缓存（cacheHitRate 传 null），牌价 × 你的输入/输出结构；
+    //   实测 = 套上这条供给自己的命中率。
+    // 排序与选站一律用保守口径——命中率是「你最近怎么用」的属性，不是站点的属性，
+    // 拿它排序会让「你反复问同一个 prompt」的站显得便宜 7 倍（秋 0.169 → 0.023）。
+    const cost = offerCost(offer, settings, benchmarks, profile ? { ...profile, cacheHitRate: null } : {})
+    const costMeasured = offerCost(offer, settings, benchmarks, profile || {})
     const score = getScore(scores, offer.id)
     const quality = score?.quality ?? null
     // 两个价格口径，分工写在定价模块里：比较一律按美元（pricing.js 的声明），
@@ -92,6 +98,35 @@ export function selectCandidates({
     const priceUsd = cost.blendedUsdPerMtokExpected ?? priceUsdLegacy
     const price = cost.blendedCnyPerMtokExpected ?? cost.blendedCnyPerMtok
     const priceLegacy = cost.blendedCnyPerMtok
+    // 实测口径（带这条供给的命中率）：只用于展示「你实际大概会付多少」，
+    // 不参与排序，也不参与网关选站。
+    const priceMeasuredUsd =
+      costMeasured.blendedUsdPerMtokExpected ?? costMeasured.blendedUsdPerMtok ?? null
+    const priceMeasured = costMeasured.blendedCnyPerMtokExpected ?? costMeasured.blendedCnyPerMtok ?? null
+    // 实测口径下的谷价：缓存折扣与谷价是两个维度，能同时存在（INAI 那种）
+    const priceMeasuredOffUsd = Number.isFinite(costMeasured.offPeakBlendedUsdPerMtokExpected)
+      ? costMeasured.offPeakBlendedUsdPerMtokExpected
+      : Number.isFinite(costMeasured.offPeakBlendedUsdPerMtok)
+        ? costMeasured.offPeakBlendedUsdPerMtok
+        : null
+    const priceMeasuredOff = Number.isFinite(costMeasured.offPeakBlendedCnyPerMtokExpected)
+      ? costMeasured.offPeakBlendedCnyPerMtokExpected
+      : Number.isFinite(costMeasured.offPeakBlendedCnyPerMtok)
+        ? costMeasured.offPeakBlendedCnyPerMtok
+        : null
+    // 谷价（空闲时段）：只有站点确实分时段计价时才有值。决策页的
+    // 「按时段价排序」用它重排；默认排序与网关路由仍走峰价。
+    const priceOffUsd = Number.isFinite(cost.offPeakBlendedUsdPerMtokExpected)
+      ? cost.offPeakBlendedUsdPerMtokExpected
+      : Number.isFinite(cost.offPeakBlendedUsdPerMtok)
+        ? cost.offPeakBlendedUsdPerMtok
+        : null
+    const priceOff = Number.isFinite(cost.offPeakBlendedCnyPerMtokExpected)
+      ? cost.offPeakBlendedCnyPerMtokExpected
+      : Number.isFinite(cost.offPeakBlendedCnyPerMtok)
+        ? cost.offPeakBlendedCnyPerMtok
+        : null
+    const hasOffPeak = Boolean(cost.hasOffPeak) && priceOffUsd !== null
     const ttftMs = score?.ttftMs ?? null
     // 真实流量的首字与速度（traffic 行里累积的样本中位）。探针量的是 1k 级
     // 短请求，实测同一站同一时刻真实首字要慢 3~4 倍，所以两者分开走两档尺子。
@@ -135,13 +170,25 @@ export function selectCandidates({
       provider,
       credential,
       price,
+      priceOff,
+      priceOffUsd,
+      hasOffPeak,
+      peakBasis: cost.peakBasis || 'none',
+      peakBasisEvidence: cost.peakBasisEvidence || null,
+      peakFactor: cost.peakFactor || 1,
       // 美元口径的期望单价：排序用这个（CNY 值只是展示口径，见上）
       priceUsd,
       // 旧口径（未按流量画像折算）——只用于对照，不参与排序
       priceUsdLegacy,
       priceLegacy,
-      // 这一条用了多少缓存命中折扣：null 表示没测到（按先验值算的）
-      cacheHitRate: cost.costProfile?.cacheHitRate ?? null,
+      // 实测口径（带命中率）：只在界面上当参考，不参与排序与选站
+      priceMeasured,
+      priceMeasuredUsd,
+      priceMeasuredOff,
+      priceMeasuredOffUsd,
+      // 这一条用了多少缓存命中折扣：null 表示没测到（按先验值算的）。
+      // 注意取的是「实测口径」那条成本，保守口径里命中率被显式置空。
+      cacheHitRate: costMeasured.costProfile?.cacheHitRate ?? profile?.cacheHitRate ?? null,
       // 命中率来源要跟着走：实测/先验/探针在界面上是三种可信度，混在一起显示会误导
       cacheHitSource: profile?.cacheHitSource || null,
       cacheHitRaw: profile?.cacheHitRaw ?? null,
@@ -244,6 +291,46 @@ export function selectCandidates({
       { priceUsd: row.priceUsd, quality: qualityScore, effectiveUsd: row.effectiveUsd },
       decisionMode,
     )
+    // 谷段口径的排序键（只有分时段计价的站才有）：决策页开关打开时用它重排，
+    // 否则谷段会一直按峰价推荐，把 INAI 这类站在半夜排到后面。
+    row.effectiveOff = row.hasOffPeak ? effectiveCost(row.priceOff, qualityScore) : null
+    row.effectiveOffUsd = row.hasOffPeak ? effectiveCost(row.priceOffUsd, qualityScore) : null
+    row.sortValueOff = row.hasOffPeak
+      ? sortValueOf(
+          { priceUsd: row.priceOffUsd, quality: qualityScore, effectiveUsd: row.effectiveOffUsd },
+          decisionMode,
+        )
+      : null
+    // 实测口径的排序键：把这条供给自己的缓存命中率算进去。
+    // 决策页可以按它重排（只影响这张表），网关选站仍用上面的保守 sortValue。
+    row.effectiveMeasured = row.priceMeasured === null ? null : effectiveCost(row.priceMeasured, qualityScore)
+    row.effectiveMeasuredUsd =
+      row.priceMeasuredUsd === null ? null : effectiveCost(row.priceMeasuredUsd, qualityScore)
+    row.sortValueMeasured =
+      row.priceMeasuredUsd === null
+        ? null
+        : sortValueOf(
+            { priceUsd: row.priceMeasuredUsd, quality: qualityScore, effectiveUsd: row.effectiveMeasuredUsd },
+            decisionMode,
+          )
+    // 实测 × 谷段：谷段时「按实测口径看」也要落到谷价，不然两个维度只生效一个
+    row.effectiveMeasuredOff =
+      row.hasOffPeak && row.priceMeasuredOff !== null ? effectiveCost(row.priceMeasuredOff, qualityScore) : null
+    row.effectiveMeasuredOffUsd =
+      row.hasOffPeak && row.priceMeasuredOffUsd !== null
+        ? effectiveCost(row.priceMeasuredOffUsd, qualityScore)
+        : null
+    row.sortValueMeasuredOff =
+      row.hasOffPeak && row.priceMeasuredOffUsd !== null
+        ? sortValueOf(
+            {
+              priceUsd: row.priceMeasuredOffUsd,
+              quality: qualityScore,
+              effectiveUsd: row.effectiveMeasuredOffUsd,
+            },
+            decisionMode,
+          )
+        : null
   }
 
   const manualIndex =
@@ -429,6 +516,28 @@ export function explain(candidates) {
     // 否则用户切到价格档后看到「有效成本」一列的数字和排名对不上
     decisionMode: c.decisionMode,
     sortValue: c.sortValue,
+    // 谷段口径的排序键（只有分时段计价的站有）：决策页开关打开时按它重排，
+    // 峰价仍留在 price / sortValue 里，两个口径都能解释给用户看
+    priceOff: c.priceOff ?? null,
+    priceOffUsd: c.priceOffUsd ?? null,
+    hasOffPeak: Boolean(c.hasOffPeak),
+    peakBasis: c.peakBasis || 'none',
+    peakFactor: c.peakFactor || 1,
+    effectiveOff: c.effectiveOff ?? null,
+    effectiveOffUsd: c.effectiveOffUsd ?? null,
+    sortValueOff: c.sortValueOff ?? null,
+    // 实测口径（含该供给自己的缓存命中率）：决策页「排序口径」切到实测时用它，
+    // 只影响展示；网关选站仍按上面的保守 sortValue
+    priceMeasured: c.priceMeasured ?? null,
+    priceMeasuredUsd: c.priceMeasuredUsd ?? null,
+    effectiveMeasured: c.effectiveMeasured ?? null,
+    effectiveMeasuredUsd: c.effectiveMeasuredUsd ?? null,
+    sortValueMeasured: c.sortValueMeasured ?? null,
+    priceMeasuredOff: c.priceMeasuredOff ?? null,
+    priceMeasuredOffUsd: c.priceMeasuredOffUsd ?? null,
+    effectiveMeasuredOff: c.effectiveMeasuredOff ?? null,
+    effectiveMeasuredOffUsd: c.effectiveMeasuredOffUsd ?? null,
+    sortValueMeasuredOff: c.sortValueMeasuredOff ?? null,
     routable: c.routable,
     probeOk: c.probeOk,
     ttftMs: c.ttftMs,

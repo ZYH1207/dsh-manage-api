@@ -93,6 +93,9 @@ export function emptyDb() {
     ignoredModels: [],
     // DSH 插件面板自己的忽略名单：只影响插件面板怎么显示，不参与路由（见 daemon/server.js）
     panelIgnoredModels: [],
+    // 手工价目表：站点没给价（或给错价）时，用户自己填的成交价
+    // 结构：{ [providerId]: { [modelKey]: { model, group, in, out, offIn, offOut, editedAt } } }
+    priceListManual: {},
     },
     providers: [],
     credentials: [],

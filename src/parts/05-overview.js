@@ -285,6 +285,208 @@ function OverviewIssues(props) {
   return h('div', null, head, h('div', { className: 'notice-list' }, rows))
 }
 
+// ── 概览榜单（2026-11-30，与网页版 overviewBoardsHtml 同口径，数据来自 state.leaderboards）──
+var OVERVIEW_BOARD_PREVIEW = 5
+var OVERVIEW_BOARD_REASONS = {
+  probes: '探测样本不足',
+  quality: '质量不够高',
+  availability: '可用性不够高',
+  share: '调用占比已很高',
+  noQuota: '没有余额数据',
+  unpriced: '用量模型没有可计价供给',
+  noSpend: '本窗口没有消耗',
+}
+
+function OverviewBoards(props) {
+  var data = props && props.data
+  // 老 daemon 只给 boards（没有 window 概念）：当单一窗口渲染，重启后自动升级
+  var windows = data && Array.isArray(data.windows) && data.windows.length > 0
+    ? data.windows
+    : data && Array.isArray(data.boards) && data.boards.length > 0
+      ? [{ id: 'days30', label: '近 30 天', boards: data.boards }]
+      : []
+  var baseBoard = 'calls'
+  var pickPair = React.useState(baseBoard)
+  var current = pickPair[0]
+  var setCurrent = pickPair[1]
+  var winPair = React.useState((data && data.defaultWindow) || 'month')
+  var currentWindow = winPair[0]
+  var setWindow = winPair[1]
+  var openPair = React.useState(false)
+  var open = openPair[0]
+  var setOpen = openPair[1]
+  if (windows.length === 0) return null
+
+  var win = windows[0]
+  for (var w = 0; w < windows.length; w += 1) {
+    if (windows[w].id === currentWindow) { win = windows[w]; break }
+  }
+  var boards = Array.isArray(win.boards) ? win.boards : []
+  if (boards.length === 0) return null
+
+  var board = boards[0]
+  for (var i = 0; i < boards.length; i += 1) {
+    if (boards[i].id === current) { board = boards[i]; break }
+  }
+  var rows = board.rows || []
+  var settings = (props && props.settings) || {}
+
+  function barWidth(row) {
+    if (board.kind === 'count') {
+      var max = 0
+      rows.forEach(function (r) { if ((Number(r.requests) || 0) > max) max = Number(r.requests) || 0 })
+      return max > 0 ? Math.max(3, (row.requests / max) * 100) : 3
+    }
+    if (board.kind === 'price') return Math.max(3, 100 - Math.min(100, Number(row.premiumPct) || 0))
+    if (board.kind === 'days') {
+      var maxDays = 1
+      rows.forEach(function (r) { if ((Number(r.daysLeft) || 0) > maxDays) maxDays = Number(r.daysLeft) || 0 })
+      return Math.max(3, ((Number(row.daysLeft) || 0) / maxDays) * 100)
+    }
+    return Math.max(3, Math.min(100, Number(row.score) || 0))
+  }
+
+  function subText(row) {
+    var parts = []
+    if (board.kind === 'count') {
+      if (row.share !== null && row.share !== undefined) parts.push('占 ' + Math.round(row.share * 100) + '%')
+      if (row.errorRate) parts.push('错误 ' + Math.round(row.errorRate * 100) + '%')
+      if (row.avgTtftMs) parts.push('首字 ' + Math.round(row.avgTtftMs) + 'ms')
+    } else if (board.kind === 'price') {
+      if (row.priceCny !== null && row.priceCny !== undefined) parts.push('实付 ' + dispMoney(row.priceCny, settings))
+      var premium = Number(row.premiumPct) || 0
+      parts.push(premium <= 0.05 ? '同模型最省' : '比最省贵 ' + premium.toFixed(1) + '%')
+      if (row.modelKey) parts.push(row.modelKey)
+    } else if (board.id === 'stability') {
+      if (row.availability !== null && row.availability !== undefined) parts.push('可用 ' + Math.round(row.availability * 100) + '%')
+      if (row.successRate !== null && row.successRate !== undefined) parts.push('成功率 ' + Math.round(row.successRate * 100) + '%')
+      parts.push((row.requests || 0) + ' 次')
+    } else if (board.id === 'runway') {
+      parts.push('余额 ' + dispMoney(row.quotaCny, settings))
+      parts.push('日均 ¥' + (Number(row.spendPerDay) || 0).toFixed(3))
+      parts.push('已用 ' + dispMoney(row.spendCny, settings))
+    } else if (board.id === 'quality') {
+      if (row.probeQuality !== null && row.probeQuality !== undefined) parts.push('探针 ' + row.probeQuality)
+      if (row.availability !== null && row.availability !== undefined) parts.push('可用 ' + Math.round(row.availability * 100) + '%')
+      if (row.errorRate) parts.push('错误 ' + Math.round(row.errorRate * 100) + '%')
+    } else {
+      if (row.quality !== null && row.quality !== undefined) parts.push('质量 ' + row.quality)
+      if (row.availability !== null && row.availability !== undefined) parts.push('可用 ' + Math.round(row.availability * 100) + '%')
+      parts.push('占 ' + Math.round((row.share || 0) * 100) + '% 调用')
+    }
+    return parts.join(' · ')
+  }
+
+  function mainText(row) {
+    if (board.kind === 'count') return fmtCompact(row.requests) + ' 次'
+    if (board.kind === 'price') {
+      var eff = row.effectiveCny === null || row.effectiveCny === undefined ? row.priceCny : row.effectiveCny
+      if (eff === null || eff === undefined) return '—/M'
+      // 小于 1 元时多留两位，避免 ¥0.0246 和 ¥0.0249 显示成同一个数
+      return (Number(eff) < 1 ? priceSym(settings) + Number(eff).toFixed(4) : dispMoney(eff, settings)) + '/M'
+    }
+    if (board.kind === 'days') {
+      var d = Number(row.daysLeft)
+      if (!isFinite(d)) return '—'
+      return d >= 365 ? (d / 365).toFixed(1) + ' 年' : Math.round(d) + ' 天'
+    }
+    return (row.score === null || row.score === undefined ? '—' : row.score) + ' 分'
+  }
+
+  var chips = boards.map(function (item) {
+    return h(
+      'button',
+      {
+        key: item.id,
+        type: 'button',
+        className: 'monitor-notice-tab',
+        'aria-pressed': item.id === board.id ? 'true' : 'false',
+        onClick: function () { setCurrent(item.id); setOpen(false) },
+      },
+      item.title,
+      h('span', { className: 'seg-count' }, (item.rows || []).length),
+    )
+  })
+
+  var shown = open ? rows : rows.slice(0, OVERVIEW_BOARD_PREVIEW)
+  var list = shown.map(function (row) {
+    var rankClass = 'board-rank' + (row.rank === 1 ? ' r1' : row.rank === 2 ? ' r2' : row.rank === 3 ? ' r3' : '')
+    return h(
+      'div',
+      { className: 'board-row', key: row.providerId + '-' + row.rank },
+      h('div', { className: rankClass }, row.rank),
+      h('div', { className: 'board-name', title: row.providerName }, row.providerName),
+      h('div', { className: 'board-bar' }, h('i', { style: { width: barWidth(row) + '%' } })),
+      h(
+        'div',
+        { className: 'board-val' },
+        h('div', { className: 'board-main' }, mainText(row)),
+        h('div', { className: 'board-sub', title: subText(row) }, subText(row)),
+      ),
+    )
+  })
+
+  var foot = null
+  var excluded = board.excluded || []
+  if (excluded.length > 0) {
+    var names = excluded.map(function (entry) {
+      if (typeof entry === 'string') return entry
+      var reasons = (entry.reasons || []).map(function (code) { return OVERVIEW_BOARD_REASONS[code] || code })
+      return entry.providerName + (reasons.length ? '（' + reasons.join('、') + '）' : '')
+    })
+    foot = h('div', { className: 'board-foot' }, '未上榜：' + names.join('、'))
+  }
+
+  return h(
+    'div',
+    null,
+    h(
+      'h3',
+      { className: 'section-title' },
+      h('span', { className: 's-icon' }, Icon('chart', { size: 14 })),
+      '站点排行榜',
+    ),
+    h(
+      'div',
+      { className: 'card' },
+      h(
+        'div',
+        { className: 'board-head' },
+        windows.length > 1
+        ? h(
+            'div',
+            { className: 'seg' },
+            windows.map(function (w) {
+              return h(
+                'button',
+                {
+                  key: w.id,
+                  type: 'button',
+                  className: w.id === win.id ? 'active' : '',
+                  onClick: function () { setWindow(w.id); setOpen(false) },
+                },
+                w.label,
+              )
+            }),
+          )
+        : h('span', { className: 'hint' }, '近 ' + (win.days || 30) + ' 天'),
+    ),
+    h('div', { className: 'seg', style: { margin: '8px 0 9px', flexWrap: 'wrap' } }, chips),
+    h('div', { className: 'board-note' }, board.note || ''),
+    h('div', { className: 'board-rows' }, list),
+    rows.length === 0 ? h('div', { className: 'hint', style: { padding: '8px 0' } }, '暂时没有满足条件的站点') : null,
+    rows.length > OVERVIEW_BOARD_PREVIEW
+      ? h(
+          'button',
+          { type: 'button', className: 'board-more', onClick: function () { setOpen(!open) } },
+          open ? '收起' : '展开全部 ' + rows.length + ' 个',
+        )
+      : null,
+    foot,
+    ),
+  )
+}
+
 function OverviewView(props) {
   var state = pickState(props)
   var providers = state.providers || []
@@ -506,6 +708,7 @@ function OverviewView(props) {
       }),
       h(MonitorFlowCard, { routing: routing })),
     h(OverviewIssues, { issues: issues }),
+  h(OverviewBoards, { data: state.leaderboards, settings: state.settings || {} }),
     h(
       'h3',
       { className: 'section-title' },
