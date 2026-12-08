@@ -4,6 +4,7 @@
      * 页面职责收敛为两块：
      *   1. 「模型接入」卡（自概览页挪入）——把 ManageAPI 的模型写进 DSH 的 provider 分组；
      *      原「网关入口」卡撤掉，接入地址（一行 + 复制）与「网关未启用」告警收编进本卡。
+     *      0.6.0 起接入地址补到三种方言（OpenAI / Anthropic / Gemini），均共用同一把 Key。
      *   2. 「最近请求」路由决策表——逐请求观测，原样保留。
      *
      * ## 为什么这里没有 Key
@@ -35,6 +36,33 @@
      *  用量页的 usageFormatTokens 也走它。 */
     function gatewayTokens(value) {
       return fmtTokenCount(value)
+    }
+
+    /** 复制到剪贴板：与页面里其它复制按钮同一套（navigator.clipboard），不可用时静默。 */
+    function gatewayCopy(text) {
+      try {
+        if (typeof navigator !== 'undefined' && navigator.clipboard && navigator.clipboard.writeText) {
+          return navigator.clipboard.writeText(String(text || ''))
+        }
+      } catch (err) {
+        /* 非安全上下文或缺权限：不打断操作 */
+      }
+      return null
+    }
+
+    /**
+     * 「网关入口」的一行：方言 / 地址 / 复制。
+     * OpenAI 用 /v1 baseUrl（Responses 也在同一入口的 /v1/responses），
+     * Anthropic / Gemini 客户端会自己拼 /v1/messages、/v1beta，所以填根地址。
+     */
+    function gatewayEntryRow(label, url, title, btnLabel) {
+      return h(
+        'div',
+        { className: 'keyrow' },
+        h('span', { style: { width: '78px', color: 'var(--muted)' } }, label),
+        h('span', { className: 'mono grow', title: url }, url),
+        h('button', { type: 'button', className: 'ghost tiny', title: title || '复制入口地址', onClick: function () { gatewayCopy(url) } }, btnLabel || '复制'),
+      )
     }
 
     function gatewayDateTime(iso) {
@@ -122,8 +150,12 @@
         rows.push({ name: name, sites: sites })
       }
       if (includeFree) {
-        // 免费池补充段：freePool.relay（免费页同源）里 modelIndex 没有的模型也补进来
-        var relay = snapshot.freePool && Array.isArray(snapshot.freePool.relay) ? snapshot.freePool.relay : []
+        // 免费池补充段：freePool.relay（免费页同源）里 modelIndex 没有的模型也补进来。
+        // 走 freeRelayRows（20-free.js）：relay 是空数组但 offers 里还有实际价 0 的供给时，
+        // 它会从快照现筛一份，否则这批免费模型永远不进「模型接入」。
+        var relay = typeof freeRelayRows === 'function'
+          ? freeRelayRows(snapshot)
+          : snapshot.freePool && Array.isArray(snapshot.freePool.relay) ? snapshot.freePool.relay : []
         var extra = {}
         for (var q = 0; q < relay.length; q++) {
           var src = relay[q] && relay[q].offer ? relay[q].offer : relay[q]
@@ -180,6 +212,7 @@
     function AutoDshCard(props) {
       var api = (props && props.api) || {}
       var baseUrl = (props && props.baseUrl) || ''
+      var rootUrl = (props && props.rootUrl) || ''
       var gateway = (props && props.gateway) || {}
       var models = autoDshModelRows(props && props.state)
       var busyState = React.useState('')
@@ -367,34 +400,36 @@
               '把 ManageAPI 的模型接进 DSH：在模型选择器的独立分组「' + groupName + '」里多选，默认模型随时可换，不用改配置文件。',
             ),
           ),
-          h('div', { className: 'card-actions' }, h(Badge, null, models.length + ' 个未忽略模型')),
+          h('div', { className: 'card-actions' },
+            h(Badge, null, models.length + ' 个未忽略模型'),
+            gateway && gateway.enabled === false
+              ? null
+              : h('button', {
+                  type: 'button',
+                  className: 'ghost tiny',
+                  disabled: gwBusy,
+                  title: '关闭后本机所有走网关的调用（包括 DSH 的模型请求）都会失败',
+                  onClick: function () {
+                    if (window.confirm('关闭网关后，本机走网关的调用会全部失败（包括 DSH 的模型请求）。确定关闭？')) {
+                      gatewayToggle(false, '网关已关闭')
+                    }
+                  },
+                }, '关闭网关')),
         ),
         // 接入地址：原「网关入口」卡收编成一行。DSH 的 ManageAPI provider 就指向它；
         // 要在别的客户端接入请到 ManageAPI 网页版（那里能看到 Key）。
         baseUrl
           ? h(
               'div',
-              { className: 'keyrow' },
-              h('span', { className: 'mono' }, baseUrl),
-              h('button', {
-                className: 'ghost tiny',
-                onClick: function () {
-                  if (navigator && navigator.clipboard) navigator.clipboard.writeText(baseUrl)
-                },
-                title: '复制接入地址',
-              }, '复制地址'),
-              gateway && gateway.enabled === false
-                ? null
-                : h('button', {
-                    className: 'ghost tiny',
-                    disabled: gwBusy,
-                    title: '关闭后本机所有走网关的调用（包括 DSH 的模型请求）都会失败',
-                    onClick: function () {
-                      if (window.confirm('关闭网关后，本机走网关的调用会全部失败（包括 DSH 的模型请求）。确定关闭？')) {
-                        gatewayToggle(false, '网关已关闭')
-                      }
-                    },
-                  }, '关闭网关'),
+              null,
+              gatewayEntryRow('OpenAI', baseUrl, 'OpenAI 与 Responses 共用这个入口，Responses 走 /v1/responses', '复制地址'),
+              gatewayEntryRow('Anthropic', rootUrl, 'Anthropic 客户端会自动拼 /v1/messages'),
+              gatewayEntryRow('Gemini', rootUrl, 'Gemini 客户端会自动拼 /v1beta'),
+              h(
+                'p',
+                { className: 'hint' },
+                'Anthropic 客户端会自动拼 /v1/messages，Gemini 客户端会自动拼 /v1beta；三种方言共用同一个 Key。',
+              ),
             )
           : null,
         gateway && gateway.enabled === false
@@ -437,6 +472,7 @@
       var health = (api && api.health) || (props && props.health) || {}
       var daemonPort = (health.daemon && health.daemon.port) || (api && api.port) || 4319
       var baseUrl = 'http://127.0.0.1:' + daemonPort + '/v1'
+      var rootUrl = 'http://127.0.0.1:' + daemonPort
 
       var routing = Array.isArray(state.routing) ? state.routing : []
       var offers = Array.isArray(state.offers) ? state.offers : []
@@ -594,7 +630,7 @@
           ),
           h('div', { className: 'view-actions' }, h('button', { className: 'ghost', onClick: reload }, '刷新')),
         ),
-        h(AutoDshCard, { state: props.state, api: api, baseUrl: baseUrl, gateway: gateway }),
+        h(AutoDshCard, { state: props.state, api: api, baseUrl: baseUrl, rootUrl: rootUrl, gateway: gateway }),
         logBlock,
       )
     }

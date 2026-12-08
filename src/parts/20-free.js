@@ -209,6 +209,44 @@
     }
 
     // ── 中转站侧（free-relay.js）──────────────────────────────────
+    /**
+     * 一条供给是不是「实际价为 0」：与 daemon 的 isFreeOffer 同口径，只做渲染层兜底。
+     * 注意不要用「价格为空」当免费——空不等于 0，倍率 null 也不能当 0。
+     */
+    function freeOfferIsZero(offer, benchmarks) {
+      if (!offer) return false
+      if (offer.priceUnit === 'per_call') return Number(offer.inPrice) === 0
+      var raw = offer.ratio
+      var hasRatio = raw !== null && raw !== undefined && raw !== ''
+      var ratio = hasRatio ? Number(raw) : NaN
+      var key = offer.benchmarkKey || offer.modelKey || offer.upstreamName
+      var base = key && benchmarks ? benchmarks[key] : null
+      // 倍率为 0：pricing.js 的 resolveOfferPrice 不认 0 倍率，这里单独识别
+      if (Number.isFinite(ratio) && ratio === 0 && base) return true
+      // 倍率计价：倍率 > 0 时只有基准价为 0 才是免费
+      if (offer.pricingMode === 'ratio' && Number.isFinite(ratio) && ratio > 0 && base) {
+        return Number(base.in) === 0 && Number(base.out) === 0
+      }
+      var hasIn = offer.inPrice !== null && offer.inPrice !== undefined && offer.inPrice !== ''
+      var hasOut = offer.outPrice !== null && offer.outPrice !== undefined && offer.outPrice !== ''
+      return hasIn && hasOut && Number(offer.inPrice) === 0 && Number(offer.outPrice) === 0
+    }
+
+    /**
+     * 免池的供给列表：优先 state.freePool.relay（daemon 排好序并带 gate / daysLeft）。
+     * 0.6.0 下 relay 偶尔是空数组、而 state.offers 里仍有实际价为 0 的供给（例如刚同步完
+     * 还没跑 rankFreePool），这时从快照现筛一份兜底，避免免池页误报「还没有免费模型」。
+     */
+    function freeRelayRows(state) {
+      var snapshot = state || {}
+      var pool = snapshot.freePool || {}
+      var relay = Array.isArray(pool.relay) ? pool.relay : []
+      if (relay.length) return relay
+      var offers = Array.isArray(snapshot.offers) ? snapshot.offers : []
+      var benchmarks = snapshot.benchmarks || {}
+      return offers.filter(function (offer) { return freeOfferIsZero(offer, benchmarks) })
+    }
+
     function FreeRelayPane(props) {
       var relay = Array.isArray(props.relay) ? props.relay : []
       var providers = Array.isArray(props.providers) ? props.providers : []
@@ -948,7 +986,7 @@
     function FreeView(props) {
       var env = freeEnv(props)
       var pool = env.state.freePool || {}
-      var relay = Array.isArray(pool.relay) ? pool.relay : []
+      var relay = freeRelayRows(env.state)
       var platforms = Array.isArray(pool.platforms) ? pool.platforms : []
       var accounts = Array.isArray(pool.accounts) ? pool.accounts : []
       var presets = (env.state.catalog && Array.isArray(env.state.catalog.platforms) && env.state.catalog.platforms) || []

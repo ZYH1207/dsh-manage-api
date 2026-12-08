@@ -1,8 +1,51 @@
 // ── 用量页：移植 web/app.js renderUsage()（2628-2749）─────────────────
-// 数据只有快照里的 30 天（state.usage）。网页版 7/90 天走 GET /api/usage?days=N，
-// 宿主没有这条代理路由 → 那两个按钮禁用并在 title 里说明。
+// 三档区间（今天 / 近 7 天 / 近 30 天）走 0.6.0 的 state.usageRanges（口径 all：
+// 网关 + 插件直连），老 daemon 没有这个字段时今天回落 usageToday、近 7/30 天
+// 从 state.usage.byDay 现加。不依赖 GET /api/usage：宿主没有代理这条路由。
 
-var USAGE_RANGE_TITLE = '宿主只代理了 GET state（含最近 30 天），没有 /api/usage 路由：7 / 90 天切换不可用'
+var USAGE_RANGES = [
+  { key: 'today', label: '今天', title: '今天（含网关流量与插件直连），读 state.usageRanges.today' },
+  { key: 'd7', label: '近 7 天', title: '近 7 天（含网关流量与插件直连），读 state.usageRanges.d7' },
+  { key: 'd30', label: '近 30 天', title: '近 30 天（含网关流量与插件直连），读 state.usageRanges.d30' },
+]
+
+/** 本地日期键（YYYY-MM-DD），与 daemon 的 localDayKey 同口径。 */
+function usageDayKey(date) {
+  var d = date instanceof Date ? date : new Date(date === undefined ? Date.now() : date)
+  if (!isFinite(d.getTime())) return ''
+  var pad = function (n) { return String(n).length < 2 ? '0' + n : String(n) }
+  return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate())
+}
+
+/** 把 byDay 里最近 days 个日期键加起来：老 daemon 没有 usageRanges 时的兜底。 */
+function usageSumDays(usage, days) {
+  var byDay = (usage && usage.byDay) || {}
+  var keys = Object.keys(byDay).sort().slice(-days)
+  var row = { requests: 0, errors: 0, input: 0, output: 0, cached: 0, cacheCreation: 0 }
+  keys.forEach(function (day) {
+    var value = byDay[day] || {}
+    row.requests += value.requests || 0
+    row.errors += value.errors || 0
+    row.input += value.input || 0
+    row.output += value.output || 0
+    row.cached += value.cached || 0
+    row.cacheCreation += value.cacheCreation || 0
+  })
+  return row
+}
+
+/** 当前区间的一行汇总：新 daemon 读 usageRanges，老 daemon 用 byDay 现加。 */
+function usageRangeRow(state, range) {
+  var key = range === 'today' || range === 'd7' ? range : 'd30'
+  var ranges = state.usageRanges || null
+  if (ranges && ranges[key]) return ranges[key]
+  if (key === 'today') {
+    if (state.usageToday) return state.usageToday
+    var byDay = (state.usage && state.usage.byDay) || {}
+    return byDay[usageDayKey()] || null
+  }
+  return usageSumDays(state.usage, key === 'd7' ? 7 : 30)
+}
 
 /** token 计数 → B / M / K。与接入页 gatewayTokens 同一份实现（基座 fmtTokenCount）。 */
 function usageFormatTokens(value) {
@@ -97,9 +140,10 @@ function UsageView(props) {
   var providers = Array.isArray(state.providers) ? state.providers : []
   var gatewayKeys = state.gateway && Array.isArray(state.gateway.keys) ? state.gateway.keys : []
 
-  var rangePair = React.useState(30)
+  var rangePair = React.useState('d30')
   var range = rangePair[0]
   var setRange = rangePair[1]
+  var rangeRow = usageRangeRow(state, range) || {}
 
   var dayEntries = React.useMemo(
     function () {
@@ -233,25 +277,23 @@ function UsageView(props) {
     )
   }
 
-  var days = range === 7 || range === 90 ? range : 30
+  var segLabel = range === 'today' ? '今天' : range === 'd7' ? '近 7 天' : '近 30 天'
   var seg = h(
     'div',
     { className: 'seg' },
-    [7, 30, 90].map(function (value) {
-      var unavailable = value !== 30
+    USAGE_RANGES.map(function (item) {
       return h(
         'button',
         {
-          key: 'r' + value,
+          key: item.key,
           type: 'button',
-          className: value === days ? 'active' : '',
-          disabled: unavailable,
-          title: unavailable ? USAGE_RANGE_TITLE : '快照自带的统计窗口就是 30 天',
+          className: item.key === range ? 'active' : '',
+          title: item.title,
           onClick: function () {
-            setRange(value)
+            setRange(item.key)
           },
         },
-        value + ' 天',
+        item.label,
       )
     }),
   )
@@ -263,29 +305,32 @@ function UsageView(props) {
     h(
       'p',
       { className: 'hint', style: { marginTop: '10px' } },
-      '最近 ' + days + ' 天 · ' + (totals.requests || 0) + ' 次请求 · ' + usageFormatTokens(usageTokenTotal(totals)) + ' token',
+      segLabel + ' · ' + (rangeRow.requests || 0) + ' 次请求 · ' + usageFormatTokens(usageTokenTotal(rangeRow)) + ' token',
     ),
     h(
       'div',
       { className: 'stats', style: { marginTop: '16px' } },
-      h('div', { className: 'stat' }, h('div', { className: 'k' }, '请求数'), h('div', { className: 'v' }, totals.requests)),
+      h('div', { className: 'stat' }, h('div', { className: 'k' }, '请求数'), h('div', { className: 'v' }, rangeRow.requests || 0)),
       h(
         'div',
         { className: 'stat' },
         h('div', { className: 'k' }, '输入 token'),
-        h('div', { className: 'v' }, usageFormatTokens(totals.input)),
+        h('div', { className: 'v' }, usageFormatTokens(rangeRow.input)),
       ),
       h(
         'div',
         { className: 'stat' },
         h('div', { className: 'k' }, '输出 token'),
-        h('div', { className: 'v' }, usageFormatTokens(totals.output)),
+        h('div', { className: 'v' }, usageFormatTokens(rangeRow.output)),
       ),
-      h('div', { className: 'stat' }, h('div', { className: 'k' }, '错误'), h('div', { className: 'v' }, totals.errors || 0)),
+      h('div', { className: 'stat' }, h('div', { className: 'k' }, '错误'), h('div', { className: 'v' }, rangeRow.errors || 0)),
     ),
-    h('h3', { className: 'section-title' }, '按天'),
+    h('h3', { className: 'section-title' }, '按天 · 近 30 天'),
     h(UsageBars, { entries: dayEntries, maxTokens: maxTokens, showLabels: dayEntries.length <= 10 }),
-    h('h3', { className: 'section-title' }, '按 Key'),
+    // 明细表是快照自带的 30 天切面：/api/state 只下发 byKey / byModel / byProvider 这一份
+    // 30 天聚合，区间切换改不了它们；固定标 30 天，别让上面的「今天」被误读成表格也是今天。
+    h('p', { className: 'hint', style: { marginTop: '18px' } }, '下面三张明细表固定为近 30 天口径。'),
+    h('h3', { className: 'section-title' }, '按 Key · 近 30 天'),
     usageTable(
       [
         { label: 'Key' },
@@ -297,7 +342,7 @@ function UsageView(props) {
       keyRows,
       5,
     ),
-    h('h3', { className: 'section-title' }, '按模型'),
+    h('h3', { className: 'section-title' }, '按模型 · 近 30 天'),
     usageTable(
       [
         { label: '模型' },
@@ -309,7 +354,7 @@ function UsageView(props) {
       modelRows,
       5,
     ),
-    h('h3', { className: 'section-title' }, '按站点'),
+    h('h3', { className: 'section-title' }, '按站点 · 近 30 天'),
     usageTable(
       [
         { label: '站点' },

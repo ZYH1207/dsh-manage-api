@@ -15,11 +15,62 @@ var MONITOR_SPEND_RANGES = [
   { key: 'month', label: '本月' },
 ]
 
-// 网页版 SERIES_COLORS：站点胶囊与堆叠柱的取色顺序（和 theme.js 里的 .series-N 一一对应）
+// 网页版 SERIES_COLORS：站点胶囊与堆叠柱的兜底色（和 theme.js 里的 .series-N 一一对应）。
+// 实际取色走 monitorSeriesVarsOf：按 providerId 散列，站点增删/余额排序变化都不会换色。
 var MONITOR_SERIES_COLORS = [
   'hsl(226 55% 52%)', 'hsl(18 60% 52%)', 'hsl(166 45% 38%)', 'hsl(268 42% 56%)',
   'hsl(340 48% 55%)', 'hsl(43 65% 45%)', 'hsl(200 50% 45%)', 'hsl(100 30% 42%)',
 ]
+
+/** 站点配色：FNV-1a 散列只决定「从哪个槽开始找」，同一张图的站点共用一张色相表。
+ *  直接拿哈希当色相会把不同站凑成 120°/122°/123° 这种肉眼分不清的组合；
+ *  分槽之后最多 18 个站两两至少差 20°。 */
+var MONITOR_SERIES_SLOTS = 18
+
+function monitorSeriesSlot(providerId) {
+  var text = String(providerId === null || providerId === undefined ? '' : providerId)
+  var hash = 2166136261
+  for (var i = 0; i < text.length; i += 1) {
+    hash ^= text.charCodeAt(i)
+    hash = Math.imul(hash, 16777619)
+  }
+  return (hash >>> 0) % MONITOR_SERIES_SLOTS
+}
+
+/** 给一组 providerId 分槽：按 id 排序依次落座，槽被占了就往后顺延，对同一组站点结果稳定 */
+function monitorSeriesHueMap(providerIds) {
+  var ids = []
+  ;(providerIds || []).forEach(function (id) {
+    if (id !== null && id !== undefined && id !== '' && ids.indexOf(id) < 0) ids.push(id)
+  })
+  ids.sort()
+  var used = {}
+  var map = {}
+  ids.forEach(function (id) {
+    var slot = monitorSeriesSlot(id)
+    var guard = 0
+    while (used[slot] && guard < MONITOR_SERIES_SLOTS) {
+      slot = (slot + 1) % MONITOR_SERIES_SLOTS
+      guard += 1
+    }
+    used[slot] = true
+    map[id] = Math.round((slot * 360) / MONITOR_SERIES_SLOTS)
+  })
+  return map
+}
+
+function monitorSeriesColor(providerId, dark, hueMap) {
+  var hue = hueMap && hueMap[providerId] !== undefined
+    ? hueMap[providerId]
+    : Math.round((monitorSeriesSlot(providerId) * 360) / MONITOR_SERIES_SLOTS)
+  return dark ? 'hsl(' + hue + ' 62% 66%)' : 'hsl(' + hue + ' 52% 45%)'
+}
+
+/** 明暗两套色挂在元素上，切主题只换 CSS 变量，不重渲染。 */
+function monitorSeriesVarsOf(providerId, hueMap) {
+  return '--series:' + monitorSeriesColor(providerId, false, hueMap) +
+    ';--series-dark:' + monitorSeriesColor(providerId, true, hueMap)
+}
 
 // ── 数值 / 时间 ───────────────────────────────────────────────
 
@@ -633,8 +684,13 @@ function monitorChartSvg(balanceSeries, spendSeries, options) {
   var colorOf = typeof opt.colorOf === 'function'
     ? opt.colorOf
     : function () { return MONITOR_SERIES_COLORS[0] }
+  var seriesVarsOf = typeof opt.seriesVarsOf === 'function'
+    ? opt.seriesVarsOf
+    : function () { return '' }
   var isAll = selected === 'ALL'
   var accent = isAll ? 'var(--accent)' : colorOf(selected)
+  // 深色主题下同一站用亮一档的色（切主题只换 CSS 变量，不重新渲染）
+  var accentDark = isAll ? 'var(--accent)' : colorOf(selected, true)
   var W = MONITOR_CHART_W
   var H = MONITOR_CHART_H
   var padL = MONITOR_CHART_PAD_L
@@ -733,8 +789,8 @@ function monitorChartSvg(balanceSeries, spendSeries, options) {
         if (v <= 0) return
         var hgt = Math.max(0.8, (v / spendMax) * innerH)
         var top = padT + innerH - ((cum + v) / spendMax) * innerH
-        parts.push('<rect x="' + left + '" y="' + top.toFixed(1) + '" width="' + barW.toFixed(1) +
-          '" height="' + hgt.toFixed(1) + '" fill="' + monitorEsc(colorOf(pid)) + '" opacity="0.85"/>')
+        parts.push('<rect class="spend-seg" style="' + monitorEsc(seriesVarsOf(pid)) + '" x="' + left + '" y="' + top.toFixed(1) + '" width="' + barW.toFixed(1) +
+          '" height="' + hgt.toFixed(1) + '" opacity="0.85"/>')
         cum += v
       })
     } else if (spendVals[i] > 0) {
@@ -787,7 +843,7 @@ function monitorChartSvg(balanceSeries, spendSeries, options) {
       monitorAxisText(known[known.length - 1], balAxis.step, settings)
   }
   return '<svg class="chart" viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="' + monitorEsc(ariaText) + '"' +
-    ' style="--chart-accent:' + monitorEsc(accent) + '">' + parts.join('') + '</svg>'
+    ' style="--chart-accent:' + monitorEsc(accent) + ';--chart-accent-dark:' + monitorEsc(accentDark) + '">' + parts.join('') + '</svg>'
 }
 
 /** 「余额概览」卡片：7/14/30 天、站点胶囊、hover 明细。 */
@@ -815,21 +871,18 @@ function MonitorChartCard(props) {
     if (spent) chartProviders.push(row.providerId)
   })
 
-  var colorOf = function (pid) {
-    var idx = Math.max(0, chartProviders.indexOf(pid))
-    return MONITOR_SERIES_COLORS[idx % MONITOR_SERIES_COLORS.length]
-  }
-  var seriesClassOf = function (pid) {
-    var idx = Math.max(0, chartProviders.indexOf(pid))
-    return 'series-' + (idx % MONITOR_SERIES_COLORS.length + 1)
-  }
+  // 配色跟着站点走（providerId 分槽），不再按余额排序里的位置分配：
+  // 否则某站余额一浮动、或新站补上余额，后面所有站整体换色，两次刷新同一站两个颜色。
+  var hueMap = monitorSeriesHueMap(chartProviders)
+  var colorOf = function (pid, dark) { return monitorSeriesColor(pid, dark, hueMap) }
+  var seriesVarsOf = function (pid) { return monitorSeriesVarsOf(pid, hueMap) }
 
   var selected = props.selected || 'ALL'
   if (selected !== 'ALL' && chartProviders.indexOf(selected) < 0) selected = 'ALL'
 
   var n = Math.max(balanceSeries.length, spendSeries.length)
   var svg = monitorChartSvg(balanceSeries, spendSeries, {
-    selected: selected, providerIds: chartProviders, colorOf: colorOf, seriesClassOf: seriesClassOf, fx: fx,
+    selected: selected, providerIds: chartProviders, colorOf: colorOf, seriesVarsOf: seriesVarsOf, fx: fx,
     settings: props.settings || {},
   })
 
@@ -884,27 +937,27 @@ function MonitorChartCard(props) {
     tipRows = [
       h('div', { key: 'head', className: 'chart-tip-head' },
         dayAt(hover) + (selected === 'ALL' ? '' : ' · ' + (nameOf[selected] || selected))),
-      h('div', { key: 'bal', className: 'chart-tip-row' },
-        h('span', null, selected === 'ALL' ? '余额合计' : '余额'),
-        h('b', null, balValue === null ? '—' : monitorPriceText(balValue))),
     ]
     if (selected === 'ALL') {
+      // 先「这一天花了多少」，再拆各站，最后余额（余额放最上面会被那排小数误读成各站余额）
+      tipRows.push(h('div', { key: 'sum', className: 'chart-tip-row' },
+        h('span', null, '花费合计（站点账单）'), h('b', null, monitorPriceText(spendSum(hover)))))
       var ranked = chartProviders.map(function (pid) {
         return { id: pid, value: spendAt(hover, pid) }
       }).filter(function (row) { return row.value > 0 }).sort(function (a, b) { return b.value - a.value })
-      if (ranked.length) {
-        tipRows.push(h('div', { key: 'sep1', className: 'chart-tip-sep' }))
-        ranked.forEach(function (row) {
-          tipRows.push(h('div', { key: 'site-' + row.id, className: 'chart-tip-row' },
-            h('span', null, h('i', { className: 'chart-tip-dot', style: { background: colorOf(row.id) } }),
-              nameOf[row.id] || String(row.id)),
-            h('b', null, monitorPriceText(row.value))))
-        })
-        tipRows.push(h('div', { key: 'sep2', className: 'chart-tip-sep' }))
-        tipRows.push(h('div', { key: 'sum', className: 'chart-tip-row' },
-          h('span', null, '花费合计'), h('b', null, monitorPriceText(spendSum(hover)))))
-      }
+      ranked.forEach(function (row) {
+        tipRows.push(h('div', { key: 'site-' + row.id, className: 'chart-tip-row' },
+          h('span', null, h('i', { className: 'chart-tip-dot', style: { background: colorOf(row.id) } }),
+            nameOf[row.id] || String(row.id)),
+          h('b', null, monitorPriceText(row.value))))
+      })
+      tipRows.push(h('div', { key: 'sep', className: 'chart-tip-sep' }))
+      tipRows.push(h('div', { key: 'bal', className: 'chart-tip-row' },
+        h('span', null, '余额合计'),
+        h('b', null, balValue === null ? '—' : monitorPriceText(balValue))))
     } else {
+      tipRows.push(h('div', { key: 'bal', className: 'chart-tip-row' },
+        h('span', null, '余额'), h('b', null, balValue === null ? '—' : monitorPriceText(balValue))))
       tipRows.push(h('div', { key: 'spend', className: 'chart-tip-row' },
         h('span', null, '花费'), h('b', null, monitorPriceText(spendSum(hover)))))
     }
@@ -931,7 +984,8 @@ function MonitorChartCard(props) {
     chartProviders.map(function (pid) {
       return h('button', {
         key: 'chip-' + pid, type: 'button',
-        className: 'monitor-chip ' + seriesClassOf(pid) + (selected === pid ? ' is-on' : ''),
+        className: 'monitor-chip' + (selected === pid ? ' is-on' : ''),
+        style: { '--series': monitorSeriesColor(pid, false, hueMap), '--series-dark': monitorSeriesColor(pid, true, hueMap) },
         onClick: function () { setHover(-1); if (typeof props.onSelect === 'function') props.onSelect(pid) },
       }, h('span', { className: 'dot' }), nameOf[pid] || String(pid))
     }))
@@ -1342,11 +1396,14 @@ function monitorGroupRow(st, providerId, ctx) {
       : null)
 }
 
-/** 站点卡「应用分组」窗格：GET groups（读代理透传）列分组 → POST apply-group 落价。 */
+/** 站点卡「应用分组」窗格：GET groups（读代理透传）列分组 → POST apply-group 落价。
+ *  顶部补「成本口径」chip（billingUnitCny / billingUnitSource）与实测按钮：
+ *  页面数字和人民币不是一回事，实测值决定审价和账单对不对得上。 */
 function MonitorGroupPickPane(props) {
   var providerId = props.providerId
   var name = props.name
   var ctx = props.ctx
+  var provider = props.provider || {}
   var dataPair = React.useState(null)
   var data = dataPair[0]
   var setData = dataPair[1]
@@ -1427,9 +1484,56 @@ function MonitorGroupPickPane(props) {
     })
   }
 
+  /**
+   * 实测成本口径：发一次最小请求（几十 token，约 ¥0.00002），用余额差反推
+   * 「价目表上 1 个数字实际花多少元」。不靠页面符号 —— 站点印的 $ / ¥ 经常只是标签。
+   * 写代理把回执瘦身成白名单字段，unit 读不到；写完重拉 state，chip 自然会变。
+   */
+  function probeUnit() {
+    if (busy) return
+    setBusy(true)
+    writeOp('POST', '/api/providers/' + encodeURIComponent(providerId) + '/probe-unit').then(function (res) {
+      setBusy(false)
+      if (res && res.ok) {
+        var body = (res && res.body) || {}
+        var unit = res.unit !== undefined ? res.unit : body.unit
+        ctx.notify(unit ? '成本口径实测完成：×' + unit : '成本口径实测完成')
+        if (typeof ctx.reload === 'function') ctx.reload()
+        setTick(function (t) { return t + 1 })
+      } else {
+        ctx.notify('实测失败：' + errText(res && res.error))
+      }
+    })
+  }
+
+  /** 成本口径 chip：有值标来源（实测 / 手填），没有就说「未实测」。 */
+  function unitChip() {
+    var raw = Number(provider.billingUnitCny)
+    var value = isFinite(raw) && raw > 0 ? raw : null
+    var source = provider.billingUnitSource || null
+    var why = provider.billingUnitEvidence && provider.billingUnitEvidence.reason
+    var text = value === null
+      ? '未实测'
+      : '×' + value + (source === 'probe' ? '（实测）' : source === 'manual' ? '（手填）' : '')
+    var title = value === null
+      ? '还没实测过：页面数字暂按 1:1 当人民币'
+      : source === 'probe'
+        ? '实测：发一次最小请求，余额差 ÷ 页面数字 = ' + value + (why ? '。' + why : '')
+        : '你手填的成本口径：页面数字 × ' + value + ' = 元'
+    return h('span', { className: 'hint', style: { margin: 0 }, title: title }, '成本口径 ', h('b', null, text))
+  }
+
   return h('div', { className: 'prov-detail', 'data-pane': 'pick' },
     loadErr ? h('p', { className: 'hint', style: { color: 'var(--danger)', margin: '0 0 6px' } }, loadErr) : null,
     !loadErr && !data ? h('p', { className: 'hint', style: { margin: 0 } }, '读取分组中…（首次会去站点拉分组，慢几秒）') : null,
+    h('div', { className: 'keyrow' },
+      unitChip(),
+      h('span', { className: 'grow' }),
+      h('button', {
+        type: 'button', className: 'ghost tiny', disabled: busy,
+        title: '发一次最小请求（约 ¥0.00002），用余额差算出「页面数字 1 元还是 1 美元」。不看页面符号，站点自己印的 $/¥ 常常是假的。',
+        onClick: probeUnit,
+      }, busy ? '实测中…' : Number(provider.billingUnitCny) > 0 ? '重测成本口径' : '实测成本口径')),
     data
       ? [
           h('p', { className: 'hint', style: { margin: '0 0 6px' } },
@@ -1697,7 +1801,7 @@ function monitorAutoScroll(event) {
 
 // ── 站点弹窗（照网页版 #prov-modal：卡片只留摘要，细活都进这个弹窗）────
 var MONITOR_MODAL_TITLES = {
-  keys: '密钥', rates: '分组倍率', usage: '用量核对',
+  keys: '密钥', rates: '分组倍率', prices: '价目表', usage: '用量核对',
   settings: '编辑', login: '账号登录', pick: '应用分组', sync: '同步详情',
 }
 
@@ -1752,6 +1856,57 @@ function MonitorSyncPane(props) {
         (report.changes.offersUnpriced ? ' · ' + report.changes.offersUnpriced + ' 条缺基准价，需要手填' : '') +
         ' · 认出 ' + report.changes.groups + ' 个分组')
     }
+    if (report.peak && report.peak.checked) {
+      var op = report.peak.offpeak || []
+      var peakLabel = op.length
+        ? '按谷价挂 ' + op.length + ' 条：' + op.slice(0, 3).map(function (x) {
+            return (x.group || x.model) + ' ×' + x.factor
+          }).join('、') + (op.length > 3 ? ' 等 ' + op.length + ' 条' : '')
+        : '没有站点按谷价挂'
+      var undCount = (report.peak.undetermined || []).length
+      row('峰谷', peakLabel + ' · 按峰价 ' + report.peak.peak + ' 条 · 单档价 ' + Math.max(0, (report.peak.none || 0) - undCount) + ' 条 · 判断不了 ' + undCount + ' 条')
+      rows.push(h('p', { key: 'peaktip', className: 'hint' },
+        '按站点原价和基准价的两档价比对识别：命中谷价 → 按谷价挂，真实倍率 = 站点倍率 × 2；命中峰价 → 直接乘倍率。官方只有一档价的模型本来就不分峰谷，单档就是对的；只有「官方有两档、站点标价对不上任何一档」才算判断不了。'))
+      // 判不了的做成一张卡：面板没有跨页跳转，就写清「缺什么、去哪一页补」。
+      var und = report.peak.undetermined || []
+      if (und.length) {
+        rows.push(h('div', { key: 'pending', className: 'pending-basis' },
+          h('div', { className: 'pending-head' }, '待补价 ' + und.length + ' 条 ',
+            h('span', { className: 'pending-sub' }, '官方这个模型有两档价，但站点标价对不上任何一档')),
+          h('ul', { className: 'pending-list' }, und.slice(0, 5).map(function (x, i) {
+            var need = x.needs === 'site-base' ? '站点没给原价' : '站点标价和官方两档都对不上'
+            return h('li', { key: 'u' + i, className: 'mono' },
+              (x.group || x.model) + ' · ' + x.model, h('span', { className: 'pending-need' }, need))
+          }), und.length > 5 ? h('li', { key: 'more' }, '等 ' + und.length + ' 条') : null),
+          h('div', { className: 'pending-actions' },
+            h('button', {
+              type: 'button', className: 'ghost tiny',
+              title: '打开这个站的价目表：看倍率、填单价',
+              onClick: function () { ctx.openModal(p.id, 'prices') },
+            }, '打开价目表'),
+            h('span', { className: 'hint', style: { marginLeft: '8px' } },
+              '基准价缺谷价的去「基准价」页补上，补完下次同步自动重判。'))))
+      }
+      // 价格体检：站点价已经写进去了，这里只报「和基准价差多少」
+      var diffs = report.priceDiffs || []
+      if (diffs.length) {
+        rows.push(h('div', { key: 'pricediff', className: 'pending-basis' },
+          h('div', { className: 'pending-head' }, '与基准价不一致 ' + diffs.length + ' 条 ',
+            h('span', { className: 'pending-sub' }, '站点价已按价目表写入，这里只提示差额')),
+          h('ul', { className: 'pending-list' }, diffs.slice(0, 6).map(function (x, i) {
+            var sign = x.diffPct > 0 ? '+' : ''
+            return h('li', { key: 'd' + i },
+              h('b', null, x.model), ' 站内 ¥' + x.siteIn + '/' + x.siteOut +
+              ' · 基准 ¥' + x.benchIn + '/' + x.benchOut + (x.offPeakRef ? '（谷价档）' : ''),
+              h('span', { className: 'pending-need' }, sign + x.diffPct + '%'))
+          }), diffs.length > 6 ? h('li', { key: 'more' }, '等 ' + diffs.length + ' 条') : null),
+          h('div', { className: 'pending-actions' },
+            h('button', {
+              type: 'button', className: 'ghost tiny',
+              onClick: function () { ctx.openModal(p.id, 'prices') },
+            }, '打开价目表核对'))))
+      }
+    }
     if (report.balance) {
       row('余额', report.balance.ok
         ? report.balance.remaining + ' ' + (report.balance.currency || '') + (report.balance.via ? '（' + report.balance.via + '）' : '')
@@ -1770,6 +1925,146 @@ function MonitorSyncPane(props) {
       '还没有调用过「完整同步」：点卡片上的「完整同步」跑一次，这里会逐阶段写清读到了什么、哪一阶段没读到。'))
   }
   return h('div', { className: 'keylist' }, rows)
+}
+
+/** 价目表 pane（照网页版 renderPriceList）：本站每条供给的倍率 / 输入 / 输出 / 折算后的峰谷价。
+ *  为什么要有：判不了峰谷的供给原来只在同步回执里提一句「去填倍率或单价」，
+ *  但站点卡上并没有一处能同时看到倍率和落价；这里把两边摊开，改完立刻重算。
+ *  判不了的行标「待补」，面板没有跨页跳转，所以只给「去基准价页补谷价」的指引。 */
+function MonitorPricesPane(props) {
+  var view = props.view
+  var ctx = props.ctx
+  var state = props.state || {}
+  var settings = state.settings || {}
+  var p = view.provider
+  var mine = (ctx.offers || []).filter(function (o) { return o && o.providerId === p.id })
+  var rowOf = {}
+  ;(Array.isArray(state.ranked) ? state.ranked : []).forEach(function (g) {
+    ;(g.rows || []).forEach(function (r) { if (r && r.offerId) rowOf[r.offerId] = r })
+  })
+
+  // 「这几把 Key 所在分组还有哪些模型」——点一下才拉，接口要走令牌、有延迟
+  var groupsPair = React.useState(null)
+  var groupsState = groupsPair[0]
+  var setGroupsState = groupsPair[1]
+  var loadGroups = function () {
+    setGroupsState({ loading: true })
+    fetchJson('/api/providers/' + encodeURIComponent(p.id) + '/price-list')
+      .then(function (data) {
+        if (data && Array.isArray(data.groups)) setGroupsState({ data: data })
+        else setGroupsState({ error: '网关没有返回分组模型清单' })
+      })
+      .catch(function (err) { setGroupsState({ error: (err && err.message) || String(err) }) })
+  }
+  function groupSection() {
+    if (!groupsState) {
+      return h('div', { className: 'row-actions', style: { marginTop: '10px' } },
+        h('button', { className: 'ghost tiny', type: 'button', onClick: loadGroups }, '读取价目表'),
+        h('span', { className: 'hint' }, '按 Key 所在分组列出全部模型；面板里只读，改价去网页版价目表。'))
+    }
+    if (groupsState.loading) return h('p', { className: 'hint' }, '读取中…')
+    if (groupsState.error) {
+      return h('p', { className: 'hint' }, '读不到站点价目表：' + groupsState.error + '。已接入的模型仍可在这里改价。')
+    }
+    var list = (groupsState.data.groups || []).filter(function (g) { return (g.models || []).length })
+    if (!list.length) return h('p', { className: 'hint' }, '站点没有返回这些分组的模型清单。')
+    return h('div', { style: { marginTop: '12px' } },
+      h('div', { className: 'hint', style: { margin: '0 0 6px' } }, '价格 = 站点原价 × 分组倍率；谷价按官方比例自动算。'),
+      list.map(function (g) {
+        return h('div', { key: g.group },
+          h('div', { className: 'group-title', style: { marginTop: '10px' } },
+            g.group,
+            h('span', { className: 'hint' }, ' ' + (g.rate == null ? '倍率未知' : '×' + g.rate) + ' · ' + g.models.length + ' 个模型')),
+          h('div', { className: 'table-wrap' },
+            h('table', null,
+              h('thead', null, h('tr', null,
+                h('th', null, '模型'), h('th', { className: 'num' }, '输入价'),
+                h('th', { className: 'num' }, '输出价'), h('th', { className: 'num' }, '谷价'))),
+              h('tbody', null, g.models.map(function (m) {
+                var tag = m.ignored
+                  ? h('span', { className: 'badge' }, '已忽略')
+                  : m.manual ? h('span', { className: 'badge' }, '手填') : null
+                var offText = !m.offPeak ? h('span', { className: 'hint' }, '—') : (m.offIn == null && m.offOut == null)
+                  ? h('span', { className: 'hint' }, '自动')
+                  : (m.offIn == null ? '—' : dispMoney(m.offIn, settings)) + ' / ' + (m.offOut == null ? '—' : dispMoney(m.offOut, settings))
+                return h('tr', { key: m.model, className: m.ignored ? 'is-off' : '' },
+                  h('td', null, h('span', { className: 'mono' }, m.model), tag),
+                  h('td', { className: 'num' }, m.inPrice == null ? '—' : dispMoney(m.inPrice, settings)),
+                  h('td', { className: 'num' }, m.outPrice == null ? '—' : dispMoney(m.outPrice, settings)),
+                  h('td', { className: 'num' }, offText))
+              }))))
+        )
+      }))
+  }
+
+  if (!mine.length) {
+    return h('div', null,
+      h('p', { className: 'hint' }, '这个站还没有同步到模型。点「完整同步」读一次站点价目表。'),
+      groupSection())
+  }
+
+  function numInput(offer, field, label) {
+    return h('input', {
+      key: field,
+      type: 'number',
+      step: '0.001',
+      placeholder: field === 'ratio' ? (offer.siteRatio == null ? '倍率' : String(offer.siteRatio)) : '—',
+      defaultValue: offer[field] == null ? '' : offer[field],
+      style: { width: '78px' },
+      title: field === 'ratio'
+        ? '站点公布的倍率（乘在基准价上）；手填单价优先于倍率'
+        : label,
+      onBlur: function (event) {
+        var raw = String(event.target.value == null ? '' : event.target.value).trim()
+        var next = raw === '' ? null : Number(raw)
+        if (next !== null && !isFinite(next)) return
+        var current = offer[field] == null ? null : Number(offer[field])
+        if (next === current) return
+        pricingSaveOffer(ctx, offer.id, { [field]: next }, label + '已保存')
+      },
+    })
+  }
+
+  var body = mine.map(function (offer) {
+    var row = rowOf[offer.id]
+    var factor = row && Number(row.peakFactor) || 1
+    // 和比价页「标价折算」同口径：期望口径，不是 25/75 老权重
+    var peakCost = row ? pricingExpectedPeak(row) : null
+    var offCost = row ? pricingExpectedOff(row) : null
+    var peakText = row && peakCost !== null
+      ? row.hasOffPeak && offCost !== null
+        ? '峰 ' + dispMoney(peakCost, settings)
+        : '单档 ' + dispMoney(peakCost, settings)
+      : '还没定价'
+    var basisText = !row ? '' : row.hasOffPeak ? '峰谷价' : '单档价'
+    // 谷价不是输入框：有峰谷的模型按官方比例（多数站 ÷2）自动算
+    var offCell = row && row.hasOffPeak && offCost !== null
+      ? h('span', { className: 'tail', title: '按基准价的谷/峰比自动算，不用手填' }, '自动 ' + dispMoney(offCost, settings))
+      : '—'
+    return h('tr', { key: offer.id },
+      h('td', null, h('div', { className: 'mono' }, offer.upstreamName || offer.modelKey),
+        offer.group ? h('div', { className: 'sub' }, offer.group) : null),
+      h('td', { className: 'num' }, numInput(offer, 'ratio', '倍率')),
+      h('td', { className: 'num' }, numInput(offer, 'inPrice', '每百万 token。有峰谷的模型填峰价，没峰谷的填唯一价')),
+      h('td', { className: 'num' }, numInput(offer, 'outPrice', '每百万 token。有峰谷的模型填峰价，没峰谷的填唯一价')),
+      h('td', { className: 'num' }, offCell),
+      h('td', null,
+        h('div', null, peakText),
+        h('div', { className: 'sub' }, basisText + (row && row.peakBasisSource === 'manual' ? ' · 已手动指定' : ''))))
+  })
+
+  return h('div', { className: 'keylist', style: { borderTop: '1px solid var(--border)', paddingTop: '8px' } },
+    h('div', { className: 'hint', style: { margin: '0 0 8px' } },
+      '有峰谷的模型：输入价、输出价填峰价，谷价按官方比例自动算（多数站就是除以 2）；没峰谷的模型填一次价，按单档算。折算综合价按你的真实 token 结构加权，和比价页「标价折算」同一口径。'),
+    h('div', { className: 'table-wrap' },
+      h('table', null,
+        h('thead', null, h('tr', null,
+          h('th', null, '上游模型'), h('th', { className: 'num' }, '倍率'),
+          h('th', { className: 'num' }, '输入价'), h('th', { className: 'num' }, '输出价'),
+          h('th', { className: 'num' }, '谷价'),
+          h('th', null, '折算综合价 /M'))),
+        h('tbody', null, body))),
+    groupSection())
 }
 
 function MonitorSiteModal(props) {
@@ -1796,10 +2091,11 @@ function MonitorSiteModal(props) {
   var body = null
   if (pane === 'keys') body = h(MonitorKeysPane, { view: view, ctx: ctx })
   else if (pane === 'rates') body = h(MonitorRatesPane, { view: view, ctx: ctx })
+  else if (pane === 'prices') body = h(MonitorPricesPane, { view: view, ctx: ctx, state: props.state })
   else if (pane === 'usage') body = h(MonitorUsagePane, { view: view, ctx: ctx })
   else if (pane === 'settings') body = h(MonitorSiteForm, { view: view, ctx: ctx })
   else if (pane === 'login') body = h(MonitorLoginForm, { providerId: p.id, name: p.name || p.id, ctx: ctx })
-  else if (pane === 'pick') body = h(MonitorGroupPickPane, { providerId: p.id, name: p.name || p.id, ctx: ctx, credentialId: props.credentialId || '' })
+  else if (pane === 'pick') body = h(MonitorGroupPickPane, { providerId: p.id, name: p.name || p.id, ctx: ctx, credentialId: props.credentialId || '', provider: p })
   else if (pane === 'sync') body = h(MonitorSyncPane, { view: view, ctx: ctx })
 
   return h('div', { className: 'modal', 'data-pane': pane, role: 'dialog', 'aria-modal': 'true', 'aria-label': title },
@@ -2462,6 +2758,7 @@ function monitorSiteCard(view, ctx) {
       act('syncPane', Icon('layers', { size: 14 }), '同步详情', '上一次完整同步读到了什么：站点自述、价目表、令牌、模型、落价、余额', function () { ctx.openModal(id, 'sync') }, modalPane === 'sync'),
       act('keys', Icon('key', { size: 14 }), '密钥', '查看这个站的 Key', function () { ctx.openModal(id, 'keys') }, modalPane === 'keys'),
       act('rates', Icon('columns', { size: 14 }), '分组倍率', '站点公布的分组与倍率', function () { ctx.openModal(id, 'rates') }, modalPane === 'rates'),
+      act('prices', Icon('table', { size: 14 }), '价目表', '这个站的价目表：每条供给的倍率、输入/输出价、折算后的峰谷价；判不了峰谷的会标「待补」', function () { ctx.openModal(id, 'prices') }, modalPane === 'prices'),
       act('usage', Icon('receipt', { size: 14 }), '用量核对', '核对站点侧用量与实际消耗', function () { ctx.openModal(id, 'usage') }, modalPane === 'usage'),
       h('button', {
         key: 'export', type: 'button', disabled: true,
@@ -3338,7 +3635,7 @@ function MonitorView(props) {
               h('button', { type: 'button', className: 'ghost', onClick: function () { setAsk(null) } }, '取消'))))
       : null,
     // 站点弹窗：卡片只留摘要，密钥/倍率/编辑/令牌/登录都在这里（照网页版 #prov-modal）
-    documentModal ? h(MonitorSiteModal, { view: documentModal, ctx: ctx, pane: modal.pane, credentialId: modal.credentialId }) : null)
+    documentModal ? h(MonitorSiteModal, { view: documentModal, ctx: ctx, pane: modal.pane, credentialId: modal.credentialId, state: state }) : null)
 }
 
 /** 按站点 id 从 views 里取出那张卡的数据（弹窗用，找不到返回 null）。 */
