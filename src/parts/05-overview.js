@@ -68,6 +68,88 @@ function overviewBalanceCny(providers, fx) {
   return counted > 0 ? Math.round(total * 100) / 100 : null
 }
 
+/** 今天的用量行（与网页版 todayUsage 同口径）：优先 state.usageToday，老 daemon 用 byDay。 */
+function overviewTodayUsage(state) {
+  if (state && state.usageToday) return state.usageToday
+  var byDay = state && state.usage && state.usage.byDay
+  if (!byDay) return null
+  var d = new Date()
+  var key = d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0')
+  return byDay[key] || null
+}
+
+/** 某个区间的用量汇总（与网页版 tokenUsageOf 同口径）：usageRanges 优先，老 daemon 用 byDay 现加。 */
+function overviewUsageOf(state, range) {
+  var key = ['today', 'd7', 'd30'].indexOf(range) >= 0 ? range : 'today'
+  var precomputed = state && state.usageRanges ? state.usageRanges[key] : null
+  if (precomputed) return precomputed
+  if (key === 'today') return overviewTodayUsage(state)
+  var byDay = state && state.usage && state.usage.byDay
+  if (!byDay) return null
+  var days = Object.keys(byDay).sort().slice(-(key === 'd7' ? 7 : 30))
+  var row = { requests: 0, input: 0, output: 0, cached: 0, cacheCreation: 0 }
+  days.forEach(function (day) {
+    var value = byDay[day]
+    if (!value) return
+    row.requests += value.requests || 0
+    row.input += value.input || 0
+    row.output += value.output || 0
+    row.cached += value.cached || 0
+    row.cacheCreation += value.cacheCreation || 0
+  })
+  return row
+}
+
+/** Token 用量卡（对齐网页版 overviewCardItems 的第 4 张）：区间切换放在卡片里。 */
+function OverviewTokenCard(props) {
+  var rangePair = React.useState('today')
+  var range = rangePair[0]
+  var setRange = rangePair[1]
+  var row = overviewUsageOf(props.state, range)
+  var tokens = row ? (row.input || 0) + (row.output || 0) + (row.cached || 0) : 0
+  var value = row && row.requests ? fmtTokenCount(tokens) : '—'
+  var sub = row && row.requests
+    ? '输入 ' + fmtTokenCount(row.input || 0) + ' / 输出 ' + fmtTokenCount(row.output || 0) + ' / 缓存 ' +
+      fmtTokenCount((row.cached || 0) + (row.cacheCreation || 0))
+    : range === 'today'
+      ? '今天还没有请求'
+      : range === 'd7' ? '近7天还没有请求' : '近30天还没有请求'
+  var seg = h('span', { className: 'spend-range' }, [
+    ['today', '今天'],
+    ['d7', '近7天'],
+    ['d30', '近30天'],
+  ].map(function (pair) {
+    return h('button', {
+      key: 'token-' + pair[0], type: 'button', className: pair[0] === range ? 'is-on' : '',
+      onClick: function () { setRange(pair[0]) },
+    }, pair[1])
+  }))
+  return monitorKpiCard('ov-token', {
+    k: 'Token 用量',
+    v: [h('span', { key: 'amount' }, value), h('span', { key: 'range-row', className: 'spend-range-row' }, seg)],
+    sub: sub,
+    wrap: true,
+    ic: 'box',
+    tint: 'tint-accent',
+    hint: '输入 / 输出 / 缓存都是净值，三者相加才是总 token；缓存写入也计入缓存。数据来自网关流量与插件直连用量。',
+  })
+}
+
+/** 平均响应卡（对齐网页版第 5 张）：只报今天的均值。 */
+function OverviewLatencyCard(props) {
+  var today = overviewTodayUsage(props.state)
+  var value = today ? fmtMs(today.avgLatencyMs) : '—'
+  var sub = today && today.requests ? '今天 ' + today.requests + ' 次请求的均值' : '今天还没有请求'
+  return monitorKpiCard('ov-latency', {
+    k: '平均响应',
+    v: value,
+    sub: sub,
+    ic: 'clock',
+    tint: 'tint-muted',
+    hint: '今天所有请求的平均总耗时（含首字与输出）。',
+  })
+}
+
 /**
  * 真实花费卡（自站点页移入概览）：只认站点账单口径（siteSpend），
  * 时间段按钮只改本地状态、不重新拉数据。数据由 OverviewView 统一拉取后传入。
@@ -148,14 +230,6 @@ function OverviewStats(props) {
   // providerCount 只数「有在售付费供给」的站）；老 daemon 没有这些字段时退回原样。
   var sitesValue = s.providerTotal === undefined ? providers.length : s.providerTotal
   var sitesSub = s.providerCount === undefined ? '' : '在售 ' + s.providerCount
-  var offersValue = s.offerCount === undefined ? props.offerCount : s.offerCount
-  var offersSub = ''
-  if (typeof s.pricedCount === 'number' && typeof offersValue === 'number') {
-    offersSub = offersValue > s.pricedCount
-      ? '已定价 ' + s.pricedCount + ' · 待定价 ' + (offersValue - s.pricedCount)
-      : '全部已定价'
-  }
-  var comparableSub = typeof s.modelCount === 'number' ? '共 ' + s.modelCount + ' 个模型' : '个模型'
 
   var totalCny = lastPoint ? lastPoint.total : overviewBalanceCny(providers, fx)
   var withBalance = (monitor.kpi && Number(monitor.kpi.withBalance)) || (lastPoint ? Object.keys(lastPoint.perProvider || {}).length : 0)
@@ -205,22 +279,8 @@ function OverviewStats(props) {
       hint: '近 7 天采集到余额的站点合计（外币站按当前汇率折算）；没有采集记录的站不计入，副标题标了覆盖数和余额快照时间——采集失败时这个数字会停在旧值',
     }),
     h(OverviewSpendCard, { settings: settings, data: props.spendData, providers: providers, onReload: props.onReload }),
-    monitorKpiCard('ov-offers', {
-      k: '模型供给',
-      v: offersValue,
-      sub: offersSub,
-      ic: 'layers',
-      tint: 'tint-accent',
-      hint: '在役模型供给条数',
-    }),
-    monitorKpiCard('ov-comparable', {
-      k: '可横向比较',
-      v: s.comparableCount === undefined ? '—' : s.comparableCount,
-      sub: comparableSub,
-      ic: 'columns',
-      tint: 'tint-muted',
-      hint: '有两个及以上站点在卖、能直接比价的模型数',
-    }),
+    h(OverviewTokenCard, { state: props.state }),
+    h(OverviewLatencyCard, { state: props.state }),
   )
 }
 
@@ -584,7 +644,6 @@ function OverviewView(props) {
     return h(
       'div',
       null,
-      h(OverviewHeadline, { headline: state.headline }),
       h(Empty, {
         title: '从添加一个中转站开始',
         desc: '填上地址和一个 Key，同步模型列表，就能看到跨站比价。',
@@ -687,7 +746,6 @@ function OverviewView(props) {
   return h(
     'div',
     null,
-    h(OverviewHeadline, { headline: state.headline }),
     h(OverviewStats, {
       summary: summary,
       providerCount: providers.length,
@@ -695,6 +753,7 @@ function OverviewView(props) {
       providers: providers,
       settings: state.settings || {},
       spendData: monitorData,
+      state: state,
       onReload: props.onReload,
     }),
     h('div', { className: 'monitor-cols monitor-cols--overview' },
@@ -707,8 +766,8 @@ function OverviewView(props) {
         settings: state.settings || {},
       }),
       h(MonitorFlowCard, { routing: routing })),
+    h(OverviewBoards, { data: state.leaderboards, settings: state.settings || {} }),
     h(OverviewIssues, { issues: issues }),
-  h(OverviewBoards, { data: state.leaderboards, settings: state.settings || {} }),
     h(
       'h3',
       { className: 'section-title' },

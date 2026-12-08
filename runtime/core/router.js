@@ -53,6 +53,13 @@ export function selectCandidates({
   profiles,
   stickyOfferId = null,
   stickinessPct = 0.05,
+  // 时段口径：'peak' 峰价 | 'offpeak' 谷价。调用方（daemon）按此刻是否谷段决定传什么；
+  // 决策页排序与网关选站必须用同一个值，否则又会出现「页面排头 ≠ 网关会调谁」这种自相矛盾的界面。
+  slot = 'peak',
+  // 成本口径：'conservative' 保守价（不假设缓存命中）| 'measured' 实测价（按缓存命中率折算）。
+  // 由 settings.costBasis 决定，页面顶部「排序口径」按钮写的就是这个开关——
+  // 它以前只管表格怎么排，网关照样按保守价选站，于是「第 1 行最便宜，当前却在第 7 行」。
+  basis = 'conservative',
 }) {
   const key = normalizeModelKey(model)
   // 用户开关：探针说可疑的也让它正常参与排序（快慢不设门槛，由体验分折算）
@@ -114,8 +121,8 @@ export function selectCandidates({
       : Number.isFinite(costMeasured.offPeakBlendedCnyPerMtok)
         ? costMeasured.offPeakBlendedCnyPerMtok
         : null
-    // 谷价（空闲时段）：只有站点确实分时段计价时才有值。决策页的
-    // 「按时段价排序」用它重排；默认排序与网关路由仍走峰价。
+    // 谷价（空闲时段）：只有站点确实分时段计价时才有值。谷段（slot='offpeak'）
+    // 排序与网关路由都用它；峰段仍按峰价。
     const priceOffUsd = Number.isFinite(cost.offPeakBlendedUsdPerMtokExpected)
       ? cost.offPeakBlendedUsdPerMtokExpected
       : Number.isFinite(cost.offPeakBlendedUsdPerMtok)
@@ -350,14 +357,14 @@ export function selectCandidates({
       }
       // 排序键随「决策侧重」变：价格档比名义单价、性价比档比有效成本、
       // 质量档先比质量再比价格。缺值在 orderKey 里统一按 Infinity 处理。
-      const byMode = compareByMode(a, b, decisionMode)
+      const byMode = compareByMode(a, b, decisionMode, slot, basis)
       if (byMode !== 0) {
         // 粘性：两条价格差很小（默认 <5%）时，优先留在「上次成功的那个站」——
         // 换站会让上游的前缀缓存作废，一次抖动就换站的代价比省下的那点钱高。
         // 差得多了就照常按排序键走，粘性不能盖过真实价差。
         if (stickyOfferId && (a.offer.id === stickyOfferId || b.offer.id === stickyOfferId)) {
-          const av = sortValueOf(a, decisionMode)
-          const bv = sortValueOf(b, decisionMode)
+          const av = sortValueOf(a, decisionMode, slot, basis)
+          const bv = sortValueOf(b, decisionMode, slot, basis)
           if (Number.isFinite(av) && Number.isFinite(bv)) {
             const base = Math.min(av, bv)
             const gap = Math.abs(av - bv)
@@ -390,6 +397,8 @@ export function selectCandidates({
       stickinessPct,
       stickyOfferId,
       manualIndex,
+      slot,
+      basis,
     })
     row.orderReason = reason.code
     row.orderReasonText = reason.text
@@ -404,7 +413,7 @@ export function selectCandidates({
 export function orderReasonBetween(
   prev,
   cur,
-  { decisionMode = 'value', stickinessPct = 0, stickyOfferId = null, manualIndex = null } = {},
+  { decisionMode = 'value', stickinessPct = 0, stickyOfferId = null, manualIndex = null, slot = 'peak', basis = 'conservative' } = {},
 ) {
   if (!prev) return { code: 'first', text: '排序键最优（同模型里它最便宜/质量最高）' }
   // 1. 准入：能不能用排在第一位，价格再好也翻不过去
@@ -420,9 +429,9 @@ export function orderReasonBetween(
     if (ip !== ic) return { code: 'manual', text: '你在决策页手动排的顺序' }
   }
   // 3. 排序键（档位决定比什么）
-  const byMode = compareByMode(prev, cur, decisionMode)
-  const pv = sortValueOf(prev, decisionMode)
-  const cv = sortValueOf(cur, decisionMode)
+  const byMode = compareByMode(prev, cur, decisionMode, slot, basis)
+  const pv = sortValueOf(prev, decisionMode, slot, basis)
+  const cv = sortValueOf(cur, decisionMode, slot, basis)
   const pct = Number.isFinite(pv) && Number.isFinite(cv) && Math.min(pv, cv) > 0
     ? Math.abs(cv - pv) / Math.min(pv, cv)
     : null
