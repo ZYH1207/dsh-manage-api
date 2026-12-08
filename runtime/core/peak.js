@@ -120,7 +120,13 @@ function nearRatio(a, b) {
  */
 export function peakBasisOf(offer = {}, base = null) {
   const declared = String(offer.peakBasis || 'auto')
-  if (declared === 'none' || declared === 'peak' || declared === 'offpeak') {
+  // 只有「用户亲手按过」才算人工断言（peakBasisSource='manual'）。
+  // 同步自己算出来又写回 offer.peakBasis 的值（source='auto'，或早期没有 source 的
+  // 旧数据）必须每轮重算：以前这里见到 none/peak/offpeak 就当人工断言直接返回，
+  // 于是第一次同步写完就永久锁死，站点改价/改峰谷时段/改分组都再也带不动它，
+  // 库里的 34 条 none + 5 条 peak 全是这么冻上的。
+  const asserted = offer.peakBasisSource === 'manual'
+  if (asserted && (declared === 'none' || declared === 'peak' || declared === 'offpeak')) {
     return { basis: declared, source: 'manual', evidence: 'manual' }
   }
   // 注意：不能信站点的 peak_rate_enabled 声明。Fox 的 /api/v1/channels/available
@@ -136,7 +142,12 @@ export function peakBasisOf(offer = {}, base = null) {
   const peakIn = Number(base?.in)
   const peakOut = Number(base?.out)
   const hasOff = Number.isFinite(offIn) && offIn > 0 && Number.isFinite(offOut) && offOut > 0
-  // 官方都没有谷价 → 这个模型本来就不分峰谷，单档就是对的，不是「判不了」
+  // 连基准价条目都没拿到（参考库缺这一条、或老调用点没传）：这是「判不了」，
+  // 不能报成「这个模型不分峰谷」——后者会让界面把它当成单档价算进比较。
+  if (!Number.isFinite(peakIn) || peakIn <= 0) {
+    return { basis: 'none', source: 'auto', evidence: 'unknown' }
+  }
+  // 有基准价、但官方没有谷价 → 这个模型本来就不分峰谷，单档就是对的，不是「判不了」
   if (!hasOff) return { basis: 'none', source: 'auto', evidence: 'no-offpeak' }
   if (!Number.isFinite(siteIn) || !Number.isFinite(siteOut)) {
     return { basis: 'none', source: 'auto', evidence: 'unknown' }

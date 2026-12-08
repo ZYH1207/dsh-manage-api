@@ -403,7 +403,7 @@ export async function fetchAvailableChannels({ baseUrl, adminToken, timeoutMs = 
     }
   }
 
-  return { groups, models, byGroup, raw: payload }
+  return { groups, models, byGroup, catalog: true, raw: payload }
 }
 
 /**
@@ -853,11 +853,15 @@ export async function fetchProviderPricing({ baseUrl, adminToken }) {
     try {
       const result = await fetchAvailableChannels({ baseUrl, adminToken })
       if (result.groups.length > 0 || result.models.length > 0) {
-        // byGroup 也一并给出去：同一模型在不同分组原价不同，缺了它落价只能退回全站价
+        // byGroup 也一并给出去：同一模型在不同分组原价不同，缺了它落价只能退回全站价。
+        // catalog=true：这个接口给的是「平台上架了什么模型」的目录，分组条目里没有
+        // 模型清单，所以 (分组 × 模型) 是笛卡尔积，不能当成「这个分组给你这些模型」，
+        // 只能用来查价。界面要列「这一档有哪些模型」时得用这个 Key 自己拉到的模型。
         return {
           groups: result.groups,
           models: result.models,
           byGroup: result.byGroup || [],
+          catalog: true,
           source: 'channels',
         }
       }
@@ -880,10 +884,24 @@ export async function fetchProviderPricing({ baseUrl, adminToken }) {
       cacheReadPrice: m.billingMode === 'token' ? (m.baseCacheRead ?? null) : null,
       cacheWritePrice: m.billingMode === 'token' ? (m.baseCacheWrite ?? null) : null,
       billingMode: m.billingMode || 'token',
+      // 广场给的是「原价」（inPrice/outPrice 两字段就是 baseIn/baseOut），但同一条记录
+      // 里还带着**含分组倍率的成交价**（model-plaza 里 inPrice = 原价 × 倍率）。
+      // 单独放成 absolute*：分组命中时直接用它当单价，不必再乘一次倍率。
+      // 以前两条路混用同一个字段，同一模型在 INAI 被算出 0.06 和 0.12 两个价。
+      absoluteIn: m.billingMode === 'token' ? (m.inPrice ?? null) : null,
+      absoluteOut: m.billingMode === 'token' ? (m.outPrice ?? null) : null,
+      // 站点声明的时段倍率（INAI：工作日 09-12、14-18 价格 ×2）。只透传不算价：
+      // 这里给的是「原价」，峰价 = 原价 × maxMultiplier，由落价环节统一折算
+      peakWindows: m.peakWindows || null,
       // 按次单价（元/次，已按站点算法乘过倍率）；token 计费时为 null
       callPrice: m.callPrice ?? null,
       // 币种不在这里给：广场/channels 的报价没有币种字段，价目表口径由站点声明
       // （core/currency.js 的 priceCurrency），落价时由 inventory 统一写入
+      // 官方价（美元/百万 token，站点自己填的）：唯一用途是判「这个站的报价到底是
+      // 人民币还是美元」——中转站普遍报「官方价打几折」，哪种读法能把原价放回官方价
+      // 附近就是哪种币种（见 core/currency.js detectPriceCurrency）。不参与落价。
+      officialIn: m.officialIn ?? null,
+      officialOut: m.officialOut ?? null,
       group: m.groupName || null,
     })
     return {
@@ -895,6 +913,13 @@ export async function fetchProviderPricing({ baseUrl, adminToken }) {
       source: 'plaza',
     }
   } catch (error) {
+    // 两条路都是 404：这个站既没有可用渠道接口、也没开模型广场——它只是不提供
+    // 价目来源，不是故障。打上 code 让「可选」调用方（如免费模型认领）能跳过，
+    // 而显式点「同步价格」的地方仍然把消息展示给用户。
+    const missingBoth =
+      channelError &&
+      /404/.test(String(channelError.message || '')) &&
+      /404/.test(String(error.message || ''))
     if (channelError) {
       // 令牌失效（401/403，Sub2API 的 TOKEN_EXPIRED 属于这类）是最常见的失败原因，
       // 给出可执行的指引而不是把两个技术错误串在一起——用户该知道下一步去哪
@@ -905,9 +930,20 @@ export async function fetchProviderPricing({ baseUrl, adminToken }) {
             `模型广场也未开启（${error.message}）。`,
         )
       }
-      throw new Error(
-        `可用渠道读取失败（${channelError.message}），模型广场也不可用（${error.message}）`,
+      const combined = `可用渠道读取失败（${channelError.message}），模型广场也不可用（${error.message}）`
+      if (missingBoth) {
+        const notSupported = new Error(combined)
+        notSupported.code = 'NO_PRICING_SOURCE'
+        throw notSupported
+      }
+      throw new Error(combined)
+    }
+    if (/404/.test(String(error.message || ''))) {
+      const notSupported = new Error(
+        '该站没有开启模型广场。填一个「令牌」就能读「可用渠道」，那里数据更全。',
       )
+      notSupported.code = 'NO_PRICING_SOURCE'
+      throw notSupported
     }
     throw new Error('该站没有开启模型广场。填一个「令牌」就能读「可用渠道」，那里数据更全。')
   }

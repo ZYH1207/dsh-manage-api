@@ -316,6 +316,16 @@ try {
   } else {
     fail('写响应只剩小字段', JSON.stringify(slim).slice(0, 200))
   }
+
+  // daemon 的 usage-check 回执是 { raw, estimate, verify }，面板按 summary.usageCheck 读；
+  // 宿主只回 summary，不在这里打包的话三个键全被瘦身丢掉，用量核对窗格永远是空的。
+  const checkSlim = summarizeWrite(
+    { raw: { site: { total_requests: 1 } }, estimate: { requests: 1 }, verify: { samples: [], site: null } },
+    {},
+  )
+  const checkOk = Boolean(checkSlim.usageCheck && checkSlim.usageCheck.estimate && checkSlim.usageCheck.verify && checkSlim.usageCheck.raw)
+  if (checkOk) ok('用量核对回执打包成 summary.usageCheck（raw / estimate / verify 不丢）')
+  else fail('用量核对回执打包', JSON.stringify(checkSlim).slice(0, 200))
 } catch (err) {
   fail('写白名单纯逻辑', String(err && err.stack ? err.stack : err).slice(0, 800))
 }

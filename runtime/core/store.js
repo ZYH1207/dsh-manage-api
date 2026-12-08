@@ -56,6 +56,10 @@ export function emptyDb() {
       // 只改「谁排前面」，不改准入——准入仍由 allowUntrusted 决定。
       // 默认 value，等于此前唯一的行为，老库升级后排序结果不变。
       decisionMode: 'value',
+      // 成本口径：'conservative' 保守价（不假设缓存命中，默认）| 'measured' 实测价（按每条供给
+      // 自己的命中率折算成「你实际大概会付多少」）。决策页顶部「排序口径」按钮写的就是它，
+      // 网关选站读同一个值——所以改它等于改路由，不只是改表格怎么排。
+      costBasis: 'conservative',
       // 成本口径（期望成本）：把「输入占比」与「缓存命中率」代入混合价。
       //   mode: 'expected' 期望成本（默认）| 'legacy' 旧口径（固定 25% 输入权重、忽略缓存）
       //   inputShare: 'auto' 用 usage.json 的实测占比 | 0..1 手填
@@ -89,6 +93,11 @@ export function emptyDb() {
       balanceWarnUsd: 1.5,
       // 价格展示币种：只影响渲染，不影响比较口径（比较一律用美元）。
       displayCurrency: 'USD',
+      // 额度汇率：1 美元额度 = ? 元人民币。中转站普遍是「充值 1 元 = 1 美元余额」，
+      // 所以默认 1 —— 站点价目表上写的 $0.06，实际付的就是 ¥0.06。
+      // **不要拿它当市场汇率用**：市场汇率（settings.fx.rates.CNY）只用于折算真实成本。
+      // 单个站不一样时，改那个站的 unitPrice（见 core/store.js provider 字段）。
+      quotaRate: 1,
     // 全局忽略的模型（归一化后的 key）：不参与比价、决策、探针、网关
     ignoredModels: [],
     // DSH 插件面板自己的忽略名单：只影响插件面板怎么显示，不参与路由（见 daemon/server.js）
@@ -218,6 +227,14 @@ export async function readDb() {
   } catch (error) {
     throw new StorageError(`数据文件解析失败：${p}（${error.message}）`)
   }
+  // 旧版程序读新版数据：字段可能已经有新语义，硬按老结构迁移会静默改写用户的库。
+  // 明确拒绝，让用户先升级，而不是「能跑就继续跑」。
+  const rawVersion = Number(raw.version)
+  if (Number.isFinite(rawVersion) && rawVersion > DB_VERSION) {
+    throw new StorageError(
+      `数据文件由更新版本的 ManageAPI 写入（version ${raw.version}，当前程序支持 ${DB_VERSION}），请升级后再试：${p}`,
+    )
+  }
   const base = emptyDb()
   const rawSettings = raw.settings || {}
   const settings = { ...base.settings, ...rawSettings }
@@ -225,6 +242,9 @@ export async function readDb() {
   // 「站点此刻忙」判成「站点死了」。老库里存的就是旧默认值 45000，只迁移它；
   // 用户手改过的其它值保持不动。
   if (Number(settings.probeTimeoutMs) === 45000) settings.probeTimeoutMs = 90000
+  // 谷段按谷价选站曾经是个开关，现在固定按当前时段判定（见 daemon/server.js 的
+  // routingSlot），老库里残留的键直接抹掉，避免设置页/API 里再冒出个没人读的开关。
+  if (settings.offPeakRouting !== undefined) delete settings.offPeakRouting
   // 阈值口径从人民币改成美元：老配置只存了 balanceWarnCny，这里折一次
   // （判断依据是原始文件里有没有 balanceWarnUsd，否则默认值会盖掉迁移）
   if (rawSettings.balanceWarnUsd === undefined) {

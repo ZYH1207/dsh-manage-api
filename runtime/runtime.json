@@ -1,6 +1,6 @@
 {
   "name": "manage-api",
-  "version": "0.5.0",
-  "bundledAt": "2026-12-01T16:24:02.545Z",
-  "source": "../ManageAPI"
+  "version": "0.6.0",
+  "bundledAt": "2026-12-08T13:47:38.357Z",
+  "source": "../../../DSH/ManageAPI"
 }
