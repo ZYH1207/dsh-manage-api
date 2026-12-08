@@ -262,6 +262,8 @@ try {
     ['DELETE', '/api/providers/p-ab12'],
     ['POST', '/api/providers/p-ab12/sync'],
     ['POST', '/api/providers/p-ab12/detect-kind'],
+    // 0.6.0：分组窗格的「实测成本口径」按钮
+    ['POST', '/api/providers/p-ab12/probe-unit'],
     ['POST', '/api/credentials'],
     ['DELETE', '/api/credentials/c-1'],
     ['POST', '/api/probes/run'],
