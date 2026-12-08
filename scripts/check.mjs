@@ -2432,6 +2432,23 @@ try {
   const dialectOk = /Anthropic/.test(gwSrc3) && /Gemini/.test(gwSrc3) && /v1\/messages/.test(gwSrc3)
   if (dialectOk) ok('接入页有 Anthropic / Gemini 入口与 /v1/messages 说明')
   else fail('接入页方言入口', '缺 Anthropic / Gemini 入口')
+
+  // 站点卡价目表窗格：路径不能带 /api（fetchJson 会拼 api/manage-api/<path>），
+  // 且宿主必须注册 price-list 透传，否则点「读取价目表」必然 404。
+  const monSrc10 = await readFile(join(root, 'src/parts/10-monitor.js'), 'utf8')
+  const routesSrc = await readFile(join(root, 'lib/routes.js'), 'utf8')
+  const priceListOk =
+    /fetchJson\('providers\/' \+ encodeURIComponent\(p\.id\) \+ '\/price-list'\)/.test(monSrc10) &&
+    !/fetchJson\('\/api\/providers\//.test(monSrc10) &&
+    /providers\\\/\[\\w-\]\+\\\/price-list/.test(routesSrc)
+  if (priceListOk) ok('价目表窗格走宿主透传的 price-list，路径不带 /api 前缀')
+  else fail('价目表透传', '前端路径带 /api，或 lib/routes.js 没有 price-list 路由')
+
+  // 监控页的 ctx 没有 setBusy/setMsg：改价必须用本窗格自己的保存函数，
+  // 直接调比价页的 pricingSaveOffer 会抛 TypeError。
+  const monitorSaveOk = /function saveOffer\(/.test(monSrc10) && !/pricingSaveOffer\(ctx/.test(monSrc10)
+  if (monitorSaveOk) ok('监控页改价走自己的 saveOffer（不借用比价页的 ctx 契约）')
+  else fail('监控页改价', '仍在用 pricingSaveOffer(ctx)，监控 ctx 没有 setBusy/setMsg')
 } catch (err) {
   fail('网页版重排对齐', String(err && err.message ? err.message : err))
 }
