@@ -832,22 +832,14 @@ try {
       ...fixtureState,
       state: { ...fixtureState.state, cacheLive: { requests: 12, cachedTokens: 3400000, billedTokens: 3700000, hitRate: 0.919 } },
     }
-    const liveText = textOf(
-      internals.DecisionView({
-        ...viewPropsOf(),
-        api: { ...viewPropsOf().api, state: liveFixture },
-        state: liveFixture,
-      }),
-    )
+    const liveText = internals.decisionLiveHitText(liveFixture.state)
     if (liveText.includes('今天的实测命中率：92%') && liveText.includes('12 单')) {
       ok('决策页写出今日实测命中率（与「实测」列同口径）')
     } else {
       fail('决策页实测命中率', liveText.slice(0, 220))
     }
     const idleFixture = { ...fixtureState, state: { ...fixtureState.state, cacheLive: { requests: 0, hitRate: null } } }
-    const idleText = textOf(
-      internals.DecisionView({ ...viewPropsOf(), api: { ...viewPropsOf().api, state: idleFixture }, state: idleFixture }),
-    )
+    const idleText = internals.decisionLiveHitText(idleFixture.state)
     if (idleText.includes('今天还没有经过网关的请求') && !idleText.includes('实测命中率：0%')) {
       ok('没有今日样本时说明「先按先验折算」，不写 0%')
     } else {
@@ -878,17 +870,17 @@ try {
       }
     }
 
-    // ── 忽略模型：按钮可用 + 弹窗按厂牌分组（曾经是灰按钮，用户报「打不开」）──
+    // ── 忽略模型：入口在顶栏（与网页版 #ignore-btn 一致），比价页只留「已忽略 N 个 · 管理」──
     try {
       const prices = textOf(internals.PricesView({
         api: { health: fixtureHealth, state: fixtureState, busy: false, reload() {}, restart() {} },
         health: fixtureHealth,
         state: fixtureState,
       }))
-      if (prices.includes('忽略模型') && !prices.includes('忽略模型弹窗未移植')) ok('比价页有「忽略模型」入口且未标注未移植')
-      else fail('比价页「忽略模型」入口', prices.slice(0, 140))
+      if (prices.includes('已忽略') && prices.includes('管理')) ok('比价页只留「已忽略 N 个 · 管理」，不再单独放按钮')
+      else fail('比价页忽略模型提示', prices.slice(0, 160))
     } catch (err) {
-      fail('比价页「忽略模型」入口', String(err && err.message ? err.message : err))
+      fail('比价页忽略模型提示', String(err && err.message ? err.message : err))
     }
     try {
       const modal = internals.IgnoredModelsModal({ state: fixtureState, api: { reload() {} }, onClose() {} })
@@ -954,10 +946,10 @@ try {
         health: fixtureHealth,
         state: fixtureState,
       }))
-      const order = ['站点', '总金额', '真实花费', '模型供给', '可横向比较']
+      const order = ['站点', '总金额', '真实花费', 'Token 用量', '平均响应']
       const pos = order.map((t) => ov.indexOf(t))
       const ordered = pos.every((p, i) => p >= 0 && (i === 0 || p > pos[i - 1]))
-      if (ordered) ok('概览 KPI 顺序：站点→总金额→真实花费→模型供给→可横向比较', pos.join(','))
+      if (ordered) ok('概览 KPI 顺序与网页端一致：站点→总金额→真实花费→Token 用量→平均响应', pos.join(','))
       else fail('概览 KPI 顺序', JSON.stringify({ pos, order }))
       if (!ov.includes('最大价差')) ok('概览已删「最大价差」卡（headline 已含同数）')
       else fail('概览已删「最大价差」卡', ov.slice(0, 160))
@@ -992,8 +984,10 @@ try {
       else fail('概览站点数用全量 providerTotal', '横幅或卡片仍在用 summary.providerCount 当站点数')
       // 卡片副行必须写清「里外口径」：只报一个数（站点 2 / 供给 17）时，
       // 用户没法判断被忽略名单、暂停站点、没定价的供给各自藏了多少。
-      const ovSubOk = ov.includes('在售 10') && ov.includes('全部已定价') && ov.includes('共 7 个模型')
-      if (ovSubOk) ok('概览卡片副行写清口径（在售 N / 已定价·待定价 / 共 N 个模型）')
+      // 与网页端 0.5 对齐后 5 张卡是：站点 / 总金额 / 真实花费 / Token 用量 / 平均响应。
+      // 副行口径只剩「在售 N」；供给数与可比较数不再占卡片位。
+      const ovSubOk = ov.includes('在售 10') && ov.includes('Token 用量') && ov.includes('平均响应')
+      if (ovSubOk) ok('概览卡片副行写清口径（在售 N），后两卡换成 Token 用量 / 平均响应')
       else fail('概览卡片副行写清口径', ov.slice(0, 240))
 
       if (gw.indexOf('模型接入') >= 0 && gw.indexOf('模型接入') < gw.indexOf('最近请求')) ok('接入页顺序：模型接入在最近请求之前')
@@ -1337,12 +1331,15 @@ console.log('\n[3e/4] 顶栏对齐网页端')
 try {
   const clientSource = await readFile(join(root, 'lib', 'client.js'), 'utf8')
 
-  const controls = ['文档', 'notify-btn', 'notify-panel', 'cur-switch', '条供给可路由', '网关']
+  const controls = ['文档', 'notify-btn', 'notify-panel', 'cur-switch', '忽略模型', '网关']
   if (controls.every((label) => clientSource.includes(label))) {
-    ok('顶栏控件齐全', '文档 / 通知 / 刷新 / 自动刷新 / 币种 / 供给可路由 / 网关状态')
+    ok('顶栏控件齐全', '文档 / 通知 / 刷新 / 自动刷新 / 币种 / 忽略模型 / 网关状态')
   } else {
     fail('顶栏控件', '缺少与网页端对齐的控件')
   }
+  // 顶栏不再报「N 条供给可路由」：这数只在探针页有用，常驻顶栏是噪音（用户 2026-12-09 要求）。
+  if (!clientSource.includes('条供给可路由')) ok('顶栏已删「供给可路由」角标')
+  else fail('顶栏「供给可路由」角标', '仍在渲染')
 
   if (/function buildNotifications\(/.test(clientSource) && /quota:/.test(clientSource) && /health:/.test(clientSource) && /fail:/.test(clientSource)) {
     ok('通知规则与网页端一致', '低余额 / 站点异常（按站聚合）/ 路由事件三类')
@@ -2449,6 +2446,29 @@ try {
   const monitorSaveOk = /function saveOffer\(/.test(monSrc10) && !/pricingSaveOffer\(ctx/.test(monSrc10)
   if (monitorSaveOk) ok('监控页改价走自己的 saveOffer（不借用比价页的 ctx 契约）')
   else fail('监控页改价', '仍在用 pricingSaveOffer(ctx)，监控 ctx 没有 setBusy/setMsg')
+
+  // 站点卡动作与网页端对齐：网页版 0.5 已把「分组倍率」「价目表」并成「分组与价格」。
+  const siteActionsOk =
+    /act\('groups'/.test(monSrc10) &&
+    /'分组与价格'/.test(monSrc10) &&
+    !/act\('rates'/.test(monSrc10) &&
+    !/act\('prices'/.test(monSrc10) &&
+    /pane === 'groups'/.test(monSrc10)
+  if (siteActionsOk) ok('站点卡只留「分组与价格」一个入口（分组倍率 + 价目表已合并）')
+  else fail('站点卡分组与价格入口', '仍有独立的 rates / prices 按钮，或缺 groups 窗格')
+
+  // 决策页说明默认收起：一屏半的解释常驻会把表格推下首屏（网页版 dec-notes-toggle 同款）。
+  const decSrc = await readFile(join(root, 'src/parts/60-decision.js'), 'utf8')
+  const notesOk = /dec-notes-toggle/.test(decSrc) && /排序规则与口径说明/.test(decSrc) && /notesOpen/.test(decSrc)
+  if (notesOk) ok('决策页「排序规则与口径说明」可折叠（默认收起）')
+  else fail('决策页说明折叠', '缺少 dec-notes-toggle 或默认展开')
+
+  // 运行时版本：runtimeDir 指向开发仓库（没有 runtime.json）时退回 package.json，
+  // 否则顶栏显示「运行时 版本未知」。
+  const idxSrc = await readFile(join(root, 'lib/index.js'), 'utf8')
+  const runtimeVersionOk = /runtimeManifest\(runtime\.dir\)/.test(idxSrc) && /package\.json/.test(idxSrc)
+  if (runtimeVersionOk) ok('运行时版本缺清单时退回 package.json（不再显示「版本未知」）')
+  else fail('运行时版本回退', '只读 runtime.json，开发仓库会显示版本未知')
 } catch (err) {
   fail('网页版重排对齐', String(err && err.message ? err.message : err))
 }

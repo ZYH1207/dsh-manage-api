@@ -537,7 +537,7 @@ function monitorSpendKpi(data, settings, range, onRange, opts) {
     v: [
       actualCny !== null
         ? h('b', { key: 'amount', className: 'spend-actual' }, monitorPriceText(actualCny))
-        : h('b', { key: 'amount', className: 'spend-actual spend-muted' }, hasSite ? '未采集' : '读不到账单'),
+        : h('b', { key: 'amount', className: 'spend-actual spend-muted' }, '未采集'),
       renewAll,
       h('span', { key: 'range-row', className: 'spend-range-row' }, seg),
       note,
@@ -1801,7 +1801,7 @@ function monitorAutoScroll(event) {
 
 // ── 站点弹窗（照网页版 #prov-modal：卡片只留摘要，细活都进这个弹窗）────
 var MONITOR_MODAL_TITLES = {
-  keys: '密钥', rates: '分组倍率', prices: '价目表', usage: '用量核对',
+  keys: '密钥', groups: '分组与价格', rates: '分组倍率', prices: '价目表', usage: '用量核对',
   settings: '编辑', login: '账号登录', pick: '应用分组', sync: '同步详情',
 }
 
@@ -1882,7 +1882,7 @@ function MonitorSyncPane(props) {
             h('button', {
               type: 'button', className: 'ghost tiny',
               title: '打开这个站的价目表：看倍率、填单价',
-              onClick: function () { ctx.openModal(p.id, 'prices') },
+              onClick: function () { ctx.openModal(p.id, 'groups') },
             }, '打开价目表'),
             h('span', { className: 'hint', style: { marginLeft: '8px' } },
               '基准价缺谷价的去「基准价」页补上，补完下次同步自动重判。'))))
@@ -1903,7 +1903,7 @@ function MonitorSyncPane(props) {
           h('div', { className: 'pending-actions' },
             h('button', {
               type: 'button', className: 'ghost tiny',
-              onClick: function () { ctx.openModal(p.id, 'prices') },
+              onClick: function () { ctx.openModal(p.id, 'groups') },
             }, '打开价目表核对'))))
       }
     }
@@ -2114,6 +2114,12 @@ function MonitorSiteModal(props) {
 
   var body = null
   if (pane === 'keys') body = h(MonitorKeysPane, { view: view, ctx: ctx })
+  // 分组与价格 = 网页版 renderSiteGroupList + renderPriceList：先列站点分组（应用/倍率），
+  // 再摊开每条供给的价目表。两块原来各占一个按钮，网页版 0.5 已合并。
+  else if (pane === 'groups') body = h('div', null,
+    h(MonitorGroupPickPane, { providerId: p.id, name: p.name || p.id, ctx: ctx, credentialId: props.credentialId || '', provider: p }),
+    h(MonitorRatesPane, { view: view, ctx: ctx }),
+    h(MonitorPricesPane, { view: view, ctx: ctx, state: props.state }))
   else if (pane === 'rates') body = h(MonitorRatesPane, { view: view, ctx: ctx })
   else if (pane === 'prices') body = h(MonitorPricesPane, { view: view, ctx: ctx, state: props.state })
   else if (pane === 'usage') body = h(MonitorUsagePane, { view: view, ctx: ctx })
@@ -2781,8 +2787,9 @@ function monitorSiteCard(view, ctx) {
       }),
       act('syncPane', Icon('layers', { size: 14 }), '同步详情', '上一次完整同步读到了什么：站点自述、价目表、令牌、模型、落价、余额', function () { ctx.openModal(id, 'sync') }, modalPane === 'sync'),
       act('keys', Icon('key', { size: 14 }), '密钥', '查看这个站的 Key', function () { ctx.openModal(id, 'keys') }, modalPane === 'keys'),
-      act('rates', Icon('columns', { size: 14 }), '分组倍率', '站点公布的分组与倍率', function () { ctx.openModal(id, 'rates') }, modalPane === 'rates'),
-      act('prices', Icon('table', { size: 14 }), '价目表', '这个站的价目表：每条供给的倍率、输入/输出价、折算后的峰谷价；判不了峰谷的会标「待补」', function () { ctx.openModal(id, 'prices') }, modalPane === 'prices'),
+      // 「分组与价格」：网页版 0.5 把「分组倍率」和「价目表」两块并成了一个面板，
+      // 这里跟同一口径——一个入口里先列站点分组，再摊开每条供给的倍率与峰谷价。
+      act('groups', Icon('columns', { size: 14 }), '分组与价格', '站点分组 + 每个模型的单价：点分组名就切过去，价格和倍率立刻重算；倍率是「单价 ÷ 基准价」算出来的，不读站点填的', function () { ctx.openModal(id, 'groups') }, modalPane === 'groups'),
       act('usage', Icon('receipt', { size: 14 }), '用量核对', '核对站点侧用量与实际消耗', function () { ctx.openModal(id, 'usage') }, modalPane === 'usage'),
       h('button', {
         key: 'export', type: 'button', disabled: true,

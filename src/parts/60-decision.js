@@ -980,6 +980,10 @@ function DecisionView(props) {
   var searchPair = React.useState('')
   var search = searchPair[0]
   var setSearch = searchPair[1]
+  // 排序规则说明默认收起（对齐网页版 dec-notes-toggle）：一屏半的说明常驻会把表格推到首屏之外
+  var notesPair = React.useState(false)
+  var notesOpen = notesPair[0]
+  var setNotesOpen = notesPair[1]
   var collapsePair = React.useState({})
   var collapse = collapsePair[0]
   var setCollapse = collapsePair[1]
@@ -1454,13 +1458,6 @@ function DecisionView(props) {
           msg.text,
         )
       : null,
-    h(DecisionUntrustedSwitch, {
-      settings: settings,
-      loading: loading,
-      saving: saving,
-      checked: allowUntrusted,
-      onChange: saveAllowUntrusted,
-    }),
     saveError
       ? h(
           'div',
@@ -1468,47 +1465,52 @@ function DecisionView(props) {
           h('div', { className: 'grow' }, h('div', { className: 'name' }, '保存失败'), h('div', { className: 'desc' }, saveError)),
         )
       : null,
-    h('p', { className: 'hint' }, decisionLiveHitText(state)),
-    h(
-      'p',
-      { className: 'hint' },
-      '「决策侧重」只重排这一页（' + modeMeta.label + (modeMeta.desc ? '：' + modeMeta.desc : '') +
-        '），不写 daemon——网页端与网关的选站口径不会被这里改动' +
-        (decisionMode !== daemonMode ? '；现在真实选站仍是「' + daemonModeMeta.label + '」' : '') +
-        '。用「置顶」或 ↑↓ 手动调整「可用」那几条的先后——不可信的站不会因为你拖它而排到前面，排序偏好也改不了准入。',
-    ),
-    h('p', { className: 'hint' }, '第一行是「置顶」：固定当前排头并进入手动顺序，再点一次回到自动；其余行用 ↑↓ 上下挪。'),
-    h(
-      'p',
-      { className: 'hint' },
-      '右上角的「排序口径」写的是服务端设置（settings.costBasis）：保守 = 不看缓存折扣，按名义单价排；实测 = 套上各站自己的缓存命中率。表格怎么排，网关就按同一口径选站——第 1 行永远是它下一次会调的那条。',
-    ),
-    measured
-      ? h(
-          'p',
-          { className: 'hint' },
-          '实测口径：按每条供给自己的缓存命中率折算，主数字是「你实际大概会付多少」。表格和网关都按这个口径选站——第 1 行就是它下一次会调的那条。',
+    h('div', { className: 'dec-head-foot' },
+      h(DecisionUntrustedSwitch, {
+        settings: settings,
+        loading: loading,
+        saving: saving,
+        checked: allowUntrusted,
+        onChange: saveAllowUntrusted,
+      }),
+      h('button', {
+        type: 'button',
+        className: 'dec-notes-toggle',
+        'aria-expanded': notesOpen ? 'true' : 'false',
+        onClick: function () { setNotesOpen(!notesOpen) },
+      }, '排序规则与口径说明')),
+    notesOpen
+      ? h('div', { className: 'dec-notes-body' },
+          h('p', { className: 'hint' }, decisionLiveHitText(state)),
+          measured
+            ? h(
+                'p',
+                { className: 'hint' },
+                '实测口径：按每条供给自己的缓存命中率折算，主数字是「你实际大概会付多少」。表格和网关都按这个口径选站——第 1 行就是它下一次会调的那条。',
+              )
+            : null,
+          slotAware
+            ? h(
+                'p',
+                { className: 'hint' },
+                '谷段：排序键用谷价（分时段计价的站半价），价格列显示谷价、副行写峰价。网关选站也走同一口径，所以表格第 1 行就是它下一次会调的那条。',
+              )
+            : null,
+          h(
+            'p',
+            { className: 'hint' },
+            '按上方「决策侧重」排序（' + modeMeta.label + (modeMeta.desc ? '：' + modeMeta.desc : '') +
+              '），想改「可用」那几条的先后就拖动行首的 ⠿ 把手，或者点「置顶」把它挪到第一位——这两件事都会写成手动顺序，网关下一次选站就按它来。不可信的站不会因为你拖它而排到前面，排序偏好也改不了准入。',
+          ),
+          h(
+            'p',
+            { className: 'hint' },
+            '注意：',
+            h('b', null, '同一个模型在不同站的状态是各自独立的'),
+            '（A 站健康、B 站掉包很正常），所以这里按「站 × 模型」逐条评估，状态下方会写明具体原因。',
+          ),
         )
       : null,
-    slotAware
-      ? h(
-          'p',
-          { className: 'hint' },
-          '谷段：排序键用谷价（分时段计价的站半价），价格列显示谷价、副行写峰价。网关选站也走同一口径，所以表格第 1 行就是它下一次会调的那条。',
-        )
-      : null,
-    h(
-      'p',
-      { className: 'hint' },
-      '首字与输出速度按「按对话长度看」选中的那一档显示（短 <60k / 中等 60–180k / 长 ≥180k token）：这一档没有真实流量样本时逐级退回全档实测、再退回探针，第二行会写明是哪种数。',
-    ),
-    h(
-      'p',
-      { className: 'hint' },
-      '注意：',
-      h('b', null, '同一个模型在不同站的状态是各自独立的'),
-      '（A 站健康、B 站掉包很正常），所以这里按「站 × 模型」逐条评估，状态下方会写明具体原因。',
-    ),
     panels,
   )
 }

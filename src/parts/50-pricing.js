@@ -794,26 +794,7 @@ function PricesView(props) {
     }),
     h('span', { className: 'hint', style: { margin: 0 } }, visibleGroups.length + ' / ' + ranked.length + ' 个模型'),
     h('span', { className: 'grow' }),
-    // 说明紧跟按钮（原来只有 hover 才看得到，忽略过模型之后才在下方提示区出现一截，
-    // 用户反馈「文字说明和按钮分开了」）——可见文案常驻，提示区的条件段随之删除。
-    h(
-      'span',
-      { className: 'hint', style: { margin: 0 } },
-      '只影响本面板显示，网关与网页版按它们自己的忽略名单走',
-    ),
-    h(
-      'button',
-      {
-        type: 'button',
-        className: 'with-icon',
-        title: '只影响本面板显示：网关、探针、网页版都按它们自己的忽略名单走',
-        onClick: function () {
-          setIgnoredOpen(true)
-        },
-      },
-      Icon('eye-off', { size: 14 }),
-      '忽略模型' + (ignoredCount ? ' ' + ignoredCount : ''),
-    ),
+    // 「忽略模型」入口在顶栏（与网页版一致），这里不再放按钮。
     state.peak
       ? h(
           'span',
@@ -833,9 +814,7 @@ function PricesView(props) {
     h(
       'p',
       { className: 'hint' },
-      '已定价的供给是只读的：输入/输出价 = 基准价 × 倍率（手填价的行显示站点申报的单价），倍率固定不可改，币种跟随顶栏开关。「' +
-        pricingSym(settings) +
-        '/百万 token」是标价折算；右边一列「实测成本」再按这条供给的缓存命中率折算，两者差多少就是缓存省下来的。人民币标价的站按「基准价」页里的汇率折算比较。要改价去「站点」页，还没定价的在下面的表格里填。',
+      '已定价的供给是只读的：输入/输出价 = 站点广场单价（手填价的行显示手填值），倍率是「单价 ÷ 基准价」算出来的、不在这里改，币种跟随右上角开关。要改价或换分组去「站点」页的「分组与价格」，还没定价的在下面的表格里填。',
     ),
     state.peak
       ? h(
@@ -848,7 +827,13 @@ function PricesView(props) {
       ? h(
           'p',
           { className: 'hint' },
-          '已忽略 ' + ignoredCount + ' 个模型：它们不出现在本面板的比价里。',
+          '已忽略 ' + ignoredCount + ' 个模型：它们不出现在本面板的比价、决策与自动 DSH 里。',
+          h('button', {
+            type: 'button',
+            className: 'ghost tiny',
+            style: { marginLeft: '8px' },
+            onClick: function () { setIgnoredOpen(true) },
+          }, '管理'),
         )
       : null,
   )
