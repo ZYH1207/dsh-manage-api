@@ -2407,6 +2407,31 @@ try {
     /只影响这张表/.test(decSrc6)
   if (decModeLocalOk) ok('决策侧重只重排本页（不写 settings.decisionMode，点了立刻生效）')
   else fail('决策侧重面板内生效', '又在写 settings.decisionMode，或没本地重排')
+
+  // 0.6.0：排序口径是服务端设置 settings.costBasis——页面怎么排，网关就按同一口径选站；
+  // 时段读 decision.slot（后端已经按它算好谷价那一套），不要前端自己猜。
+  const decBasisOk =
+    /settings\.costBasis/.test(decSrc6) &&
+    /PATCH', '\/api\/settings', \{ costBasis/.test(decSrc6) &&
+    /decision\.slot/.test(decSrc6)
+  if (decBasisOk) ok('决策页排序口径读 settings.costBasis 并写回，时段读 decision.slot')
+  else fail('决策页排序口径', '没读 settings.costBasis / 没写回 / 没读 decision.slot')
+
+  const priceSrc5 = await readFile(join(root, 'src/parts/50-pricing.js'), 'utf8')
+  const measuredOk =
+    /pricingMeasuredCell/.test(priceSrc5) && /measuredCnyPerMtok/.test(priceSrc5) && /ratioIn/.test(priceSrc5)
+  if (measuredOk) ok('比价页有实测成本列，倍率优先用后端算出的 ratioIn')
+  else fail('比价页实测成本', '缺实测成本列或没读 ratioIn')
+
+  const usageSrc8 = await readFile(join(root, 'src/parts/80-usage.js'), 'utf8')
+  const rangesOk = /usageRanges/.test(usageSrc8) && /近 7 天/.test(usageSrc8) && /近 30 天/.test(usageSrc8)
+  if (rangesOk) ok('用量页三档区间读 state.usageRanges（今天 / 近 7 天 / 近 30 天）')
+  else fail('用量页三档', '没读 usageRanges 或缺档位')
+
+  const gwSrc3 = await readFile(join(root, 'src/parts/30-gateway.js'), 'utf8')
+  const dialectOk = /Anthropic/.test(gwSrc3) && /Gemini/.test(gwSrc3) && /v1\/messages/.test(gwSrc3)
+  if (dialectOk) ok('接入页有 Anthropic / Gemini 入口与 /v1/messages 说明')
+  else fail('接入页方言入口', '缺 Anthropic / Gemini 入口')
 } catch (err) {
   fail('网页版重排对齐', String(err && err.message ? err.message : err))
 }
