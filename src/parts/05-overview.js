@@ -584,7 +584,6 @@ function OverviewView(props) {
     return h(
       'div',
       null,
-      h(OverviewHeadline, { headline: state.headline }),
       h(Empty, {
         title: '从添加一个中转站开始',
         desc: '填上地址和一个 Key，同步模型列表，就能看到跨站比价。',
@@ -687,7 +686,6 @@ function OverviewView(props) {
   return h(
     'div',
     null,
-    h(OverviewHeadline, { headline: state.headline }),
     h(OverviewStats, {
       summary: summary,
       providerCount: providers.length,
@@ -707,8 +705,8 @@ function OverviewView(props) {
         settings: state.settings || {},
       }),
       h(MonitorFlowCard, { routing: routing })),
+    h(OverviewBoards, { data: state.leaderboards, settings: state.settings || {} }),
     h(OverviewIssues, { issues: issues }),
-  h(OverviewBoards, { data: state.leaderboards, settings: state.settings || {} }),
     h(
       'h3',
       { className: 'section-title' },
