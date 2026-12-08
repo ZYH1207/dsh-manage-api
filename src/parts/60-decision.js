@@ -66,12 +66,63 @@ var DECISION_ORDER_REASON_LABEL = {
   manual: '手动顺序',
 }
 
-/** 当前档真正用来排序的那个值：质量档看质量，价格档看名义价，性价比档看有效成本。 */
-function decisionSortValue(candidate, modeKey) {
+/** null / undefined / NaN 一律当「没有这个数」，不能变成 0。 */
+function decisionNum(value) {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null
+}
+
+/** 有就用主值，没有退回备选：谷价这一档缺字段时退峰价，别让整行变成「—」。 */
+function decisionSlotNum(primary, fallback) {
+  var v = decisionNum(primary)
+  return v === null ? decisionNum(fallback) : v
+}
+
+/**
+ * 当前档真正用来排序的那个值（USD，与 core/decision-mode.js#orderKey 同一口径）：
+ * 质量档看质量，价格档看名义价，性价比档看有效成本。
+ *
+ * 口径与时段必须和排序走同一条路，否则「第 1 行」和「排序键那一列」对不上：
+ *   ctx.measured  —— 实测口径取 *Measured* 字段（套上这条供给自己的缓存命中率）
+ *   ctx.slotAware —— 谷段优先取 *Off 字段，没有谷价的行走峰价
+ */
+function decisionSortValue(candidate, modeKey, ctx) {
   if (!candidate) return null
-  if (modeKey === 'quality') return candidate.quality === undefined ? null : candidate.quality
-  if (modeKey === 'price') return typeof candidate.priceUsd === 'number' ? candidate.priceUsd : null
-  return typeof candidate.effectiveUsd === 'number' ? candidate.effectiveUsd : null
+  var measured = Boolean(ctx && ctx.measured)
+  var off = Boolean(ctx && ctx.slotAware) && Boolean(candidate.hasOffPeak)
+  if (modeKey === 'quality') return decisionNum(candidate.quality)
+  if (modeKey === 'price') {
+    return measured
+      ? decisionSlotNum(off ? candidate.priceMeasuredOffUsd : null, candidate.priceMeasuredUsd)
+      : decisionSlotNum(off ? candidate.priceOffUsd : null, candidate.priceUsd)
+  }
+  return measured
+    ? decisionSlotNum(off ? candidate.effectiveMeasuredOffUsd : null, candidate.effectiveMeasuredUsd)
+    : decisionSlotNum(off ? candidate.effectiveOffUsd : null, candidate.effectiveUsd)
+}
+
+/** 价格列要显示的 CNY 值：口径 + 时段与 decisionSortValue 同一条路（一个显示、一个比较）。 */
+function decisionShownPrice(candidate, ctx) {
+  var measured = Boolean(ctx && ctx.measured)
+  var off = Boolean(ctx && ctx.slotAware) && Boolean(candidate.hasOffPeak)
+  return measured
+    ? decisionSlotNum(off ? candidate.priceMeasuredOff : null, candidate.priceMeasured)
+    : decisionSlotNum(off ? candidate.priceOff : null, candidate.price)
+}
+
+/** 性价比档要显示的那个数（CNY）：口径 + 时段同上。 */
+function decisionShownEffective(candidate, ctx) {
+  var measured = Boolean(ctx && ctx.measured)
+  var off = Boolean(ctx && ctx.slotAware) && Boolean(candidate.hasOffPeak)
+  return measured
+    ? decisionSlotNum(off ? candidate.effectiveMeasuredOff : null, candidate.effectiveMeasured)
+    : decisionSlotNum(off ? candidate.effectiveOff : null, candidate.effective)
+}
+
+/** 某个决策该按峰价还是谷价排：decision.slot 优先，轻量 state 退回此刻的峰谷状态。 */
+function decisionSlotOf(decision, peakState) {
+  var slot = decision && decision.slot
+  if (slot === 'peak' || slot === 'offpeak') return slot
+  return peakState === 'offpeak' ? 'offpeak' : 'peak'
 }
 
 /** 排序键列（照网页端 sortCell）：主值是当前档的排序键，第二行说明「为什么排在这」——
@@ -83,17 +134,21 @@ function decisionSortCell(candidate, prev, ctx) {
   if (modeKey === 'quality') {
     main = candidate.quality === null || candidate.quality === undefined ? '—' : Number(candidate.quality).toFixed(2)
   } else if (modeKey === 'price') {
-    main = candidate.price === null || candidate.price === undefined ? '—' : decisionPriceText(candidate.price, ctx.settings)
+    // 主数字必须和排序键同一个值：谷段取谷价、实测口径取实测价，
+    // 否则名次按谷价/实测价算，数字还写着峰价，看着就像排序坏了
+    var shown = decisionShownPrice(candidate, ctx)
+    main = shown === null ? '—' : decisionPriceText(shown, ctx.settings)
   } else {
-    main = candidate.effective === null || candidate.effective === undefined ? '—' : decisionPriceText(candidate.effective, ctx.settings)
+    var shownEffective = decisionShownEffective(candidate, ctx)
+    main = shownEffective === null ? '—' : decisionPriceText(shownEffective, ctx.settings)
   }
   var code = candidate.orderReason || null
   var sub = null
   if (!prev) {
     sub = h('div', { className: 'sub', style: { color: 'var(--faint)' } }, modeKey === 'quality' ? '最高' : '最低')
   } else if (code === 'key' || code === 'sticky') {
-    var cv = decisionSortValue(candidate, modeKey)
-    var pv = decisionSortValue(prev, modeKey)
+    var cv = decisionSortValue(candidate, modeKey, ctx)
+    var pv = decisionSortValue(prev, modeKey, ctx)
     // 质量档「越大越好」，其余两档「越小越好」，差值方向要跟着翻
     if (cv !== null && pv !== null && Math.min(Math.abs(cv), Math.abs(pv)) > 0) {
       var cheap = modeKey === 'quality' ? -1 : 1
@@ -158,6 +213,8 @@ var DECISION_BUCKET_LABEL = { short: '短对话', mid: '中等对话', long: '�
 var DECISION_BUCKET_KEYS = ['short', 'mid', 'long']
 // 模块级：切到别的页签再回来还停在刚才那一档
 var decisionSpeedBucket = 'long'
+// 时段口径：每条决策自己带 decision.slot（后端按它算好了谷价那一套），
+// 缺省才退回此刻的峰谷状态；网关选站也走同一口径，不另设开关。
 
 /**
  * 本面板自己选的「决策侧重」。
@@ -167,6 +224,13 @@ var decisionSpeedBucket = 'long'
  * 「我想按哪种口径看这张表」，所以它只重排这一页，值为空时跟随 daemon 的档位。
  */
 var decisionViewMode = ''
+
+/**
+ * 排序口径（保守 vs 实测）：唯一来源是服务端 settings.costBasis，网关选站读的也是它。
+ * 这里只是轻量 state（没带 settings）时的首屏回落，切页签保持；
+ * state 一到就以服务端值为准，页面不再自己存一份口径。
+ */
+var decisionPanelBasis = 'conservative'
 
 function decisionBucketName(key) {
   return DECISION_BUCKET_LABEL[key] || ''
@@ -306,7 +370,9 @@ function decisionExperienceTitle(candidate) {
 
 function decisionRow(candidate, index, decision, ctx, prev) {
   var badge = decisionStatus(candidate)
-  var isChosen = candidate.offerId === decision.chosenOfferId
+  var isChosen = ctx.slotAware
+    ? index === 0 && Boolean(candidate.routable)
+    : candidate.offerId === decision.chosenOfferId
   var busy = ctx.busy !== '' && ctx.busy !== decision.modelKey
   // 只有第一行把「上移」换成「置顶」——第一行本来也没法再往上挪。
   // 置顶 = 冻结当前排头（写一条手动顺序）；再点一次清空手动顺序 = 回到自动。
@@ -506,7 +572,39 @@ function decisionRow(candidate, index, decision, ctx, prev) {
     h(
       'td',
       { className: 'num' },
-      candidate.price === null || candidate.price === undefined ? '—' : decisionPriceText(candidate.price, ctx.settings),
+      (function () {
+        // 主数字给「当前口径 + 当前时段」的价：保守 = 不看缓存的标价折算；实测 = 套上本站命中率。
+        // 谷段再看有没有谷价，另一档写在第二行，免得排名按谷价、数字还写峰价。
+        var basisMeasured = Boolean(ctx.measured)
+        var shown = decisionShownPrice(candidate, ctx)
+        var peakPrice = basisMeasured ? decisionNum(candidate.priceMeasured) : decisionNum(candidate.price)
+        var otherPrice = basisMeasured ? decisionNum(candidate.price) : decisionNum(candidate.priceMeasured)
+        var useOff =
+          Boolean(ctx.slotAware) && Boolean(candidate.hasOffPeak) && shown !== null && peakPrice !== null && shown !== peakPrice
+        var main = useOff
+          ? [
+              h('div', { key: 'off' }, decisionPriceText(shown, ctx.settings)),
+              h('div', { key: 'peak', className: 'sub' }, '峰 ' + decisionPriceText(peakPrice, ctx.settings)),
+            ]
+          : shown === null
+            ? '—'
+            : decisionPriceText(shown, ctx.settings)
+        if (otherPrice === null) return main
+        return [
+          h('div', { key: 'main' }, main),
+          h(
+            'div',
+            {
+              key: 'other',
+              className: 'sub',
+              title: basisMeasured
+                ? '排序口径=实测：已套上这条供给自己的缓存命中率'
+                : '保守口径：不含缓存折扣，网关选站用的就是这个数',
+            },
+            (basisMeasured ? '保守 ' : '实测 ') + decisionPriceText(otherPrice, ctx.settings),
+          ),
+        ]
+      })(),
     ),
     h(
       'td',
@@ -526,45 +624,29 @@ function decisionRow(candidate, index, decision, ctx, prev) {
 }
 
 /**
- * 本地面板重排：排序口径照抄 core/decision-mode.js#orderKey / compareByMode，
- * 只重排「这一页怎么摊开」，不写 daemon、不动真实选站顺序。
- *
- * 手动顺序（decision.manual）时整段跳过：那份顺序是用户点出来的（置顶/↑↓），
- * 重排等于把它抹掉；daemon 也已经按「可路由优先 + 手动序号」排好了。
+ * 谷段口径的排序键：分时段计价的站用谷价（sortValueOff），其余站仍用峰价那一套。
+ * 两种口径在这里混排是对的——对不分峰谷的站来说，此刻的成本就是它的峰价。
  */
-function decisionModeOrderKey(candidate, mode) {
-  var INF = Number.POSITIVE_INFINITY
-  var price = Number.isFinite(candidate && candidate.priceUsd) ? candidate.priceUsd : INF
-  var quality = Number.isFinite(candidate && candidate.quality) ? candidate.quality : null
-  var effective = Number.isFinite(candidate && candidate.effectiveUsd) ? candidate.effectiveUsd : INF
-  if (mode === 'price') return [price]
-  // 没有质量证据（null）排在最差后面：它连「可信」都还没被证明
-  if (mode === 'quality') return [quality === null ? 0 : -quality, price]
-  return [effective]
+function decisionSlotCost(candidate) {
+  if (candidate && candidate.hasOffPeak && Number.isFinite(candidate.sortValueOff)) return candidate.sortValueOff
+  return Number.isFinite(candidate && candidate.sortValue) ? candidate.sortValue : Number.POSITIVE_INFINITY
 }
 
-function decisionCompareMode(a, b, mode) {
-  var ka = decisionModeOrderKey(a, mode)
-  var kb = decisionModeOrderKey(b, mode)
-  var len = Math.max(ka.length, kb.length)
-  for (var i = 0; i < len; i += 1) {
-    var va = ka[i] === undefined ? 0 : ka[i]
-    var vb = kb[i] === undefined ? 0 : kb[i]
-    if (va === vb) continue
-    return va < vb ? -1 : 1
-  }
-  return 0
+/** 实测口径的排序键：谷段有谷价就用谷段实测键，否则退回实测键，再退回保守键。 */
+function decisionMeasuredCost(candidate, slotAware) {
+  var c = candidate || {}
+  if (slotAware && c.hasOffPeak && Number.isFinite(c.sortValueMeasuredOff)) return c.sortValueMeasuredOff
+  if (Number.isFinite(c.sortValueMeasured)) return c.sortValueMeasured
+  return decisionSlotCost(c)
 }
 
-function decisionCandidatesForPanel(decision, modeKey) {
-  var list = Array.isArray(decision.candidates) ? decision.candidates.slice() : []
-  var mode = modeKey || 'value'
-  if (decision.manual) return list
+/** 同一套键排先后：可路由的永远在前（准入优先于偏好），其余按给定键升序，同键比样本量。 */
+function decisionSortByKey(list, keyOf) {
   return list.sort(function (a, b) {
-    // 可用性永远优先：本页重排也不能把不可信的站顶上去
     if (Boolean(a.routable) !== Boolean(b.routable)) return a.routable ? -1 : 1
-    var byMode = decisionCompareMode(a, b, mode)
-    if (byMode !== 0) return byMode
+    var ka = keyOf(a)
+    var kb = keyOf(b)
+    if (ka !== kb) return ka < kb ? -1 : 1
     var sa = Number.isFinite(a.samples) ? a.samples : 0
     var sb = Number.isFinite(b.samples) ? b.samples : 0
     if (sa !== sb) return sb - sa
@@ -572,12 +654,107 @@ function decisionCandidatesForPanel(decision, modeKey) {
   })
 }
 
+/**
+ * 本页重排（只在没有后端次序、或本页选了别的「决策侧重」时才用）：
+ * 排序键与排序键那一列是同一个函数算出来的，名次和数字永远对得上。
+ * 质量档是词典序：先质量（大的在前），同质量再比价格——照 core/decision-mode.js#orderKey。
+ */
+function decisionSortByBasis(list, ctx) {
+  var modeKey = ctx.modeKey || 'value'
+  if (modeKey !== 'quality') {
+    return decisionSortByKey(list, function (candidate) {
+      var v = decisionSortValue(candidate, modeKey, ctx)
+      return v === null ? Number.POSITIVE_INFINITY : v
+    })
+  }
+  return list.sort(function (a, b) {
+    if (Boolean(a.routable) !== Boolean(b.routable)) return a.routable ? -1 : 1
+    var qa = decisionNum(a && a.quality)
+    var qb = decisionNum(b && b.quality)
+    if (qa === null || qb === null) {
+      if (qa !== qb) return qa === null ? 1 : -1
+    } else if (qa !== qb) {
+      return qb - qa
+    }
+    var pa = decisionSortValue(a, 'price', ctx)
+    var pb = decisionSortValue(b, 'price', ctx)
+    var va = pa === null ? Number.POSITIVE_INFINITY : pa
+    var vb = pb === null ? Number.POSITIVE_INFINITY : pb
+    if (va !== vb) return va < vb ? -1 : 1
+    var sa = Number.isFinite(a.samples) ? a.samples : 0
+    var sb = Number.isFinite(b.samples) ? b.samples : 0
+    if (sa !== sb) return sb - sa
+    return String(a.offerId).localeCompare(String(b.offerId))
+  })
+}
+
+/** 这个模型此刻的手动顺序（没有就是 null）：state.manualOrder 是后端给前端看的权威副本。 */
+function decisionManualOrder(decision, ctx) {
+  var stored = ctx && ctx.manualOrder ? ctx.manualOrder[decision.modelKey] : null
+  if (Array.isArray(stored) && stored.length) return stored
+  return decision.manual && Array.isArray(decision.candidates)
+    ? decision.candidates.map(function (candidate) {
+        return candidate.offerId
+      })
+    : null
+}
+
+/**
+ * 这个模型此刻该按什么次序摊开。
+ *
+ * 后端已经按 settings.costBasis + 当前时段排好了（decision.basis 就是它用的口径），
+ * 直接照抄它的次序——前端再重排一遍只会引入第二套 tie-break，又把「第 1 行」
+ * 和「当前」拉开，这正是之前那个 bug 的形态。
+ *
+ * 两种情况仍在本页重排：轻量 state 没带 decision.basis；或本页选了别的「决策侧重」
+ * （那个开关本来就只改这一页）。
+ * 手动顺序压过口径排序（网关也按它选站），不可路由的候选永远排在最后。
+ */
+function decisionCandidatesForPanel(decision, ctx) {
+  var list = Array.isArray(decision.candidates) ? decision.candidates.slice() : []
+  var slotAware = Boolean(ctx && ctx.slotAware)
+  var measured = Boolean(ctx && ctx.measured)
+  var auto
+  if (decision.basis && !ctx.modeDiff) auto = list
+  else if (ctx.modeDiff) auto = decisionSortByBasis(list.slice(), ctx)
+  else if (slotAware || measured) {
+    auto = decisionSortByKey(list.slice(), function (candidate) {
+      return measured ? decisionMeasuredCost(candidate, slotAware) : decisionSlotCost(candidate)
+    })
+  } else auto = decisionSortByBasis(list.slice(), ctx)
+  var manualIds = decisionManualOrder(decision, ctx)
+  if (!manualIds) return auto
+  var byId = {}
+  auto.forEach(function (candidate) {
+    byId[candidate.offerId] = candidate
+  })
+  var placed = {}
+  var head = []
+  // 手动顺序里失效的 id（站删了/停用了）直接跳过，不占位
+  manualIds.forEach(function (id) {
+    var candidate = byId[id]
+    if (!candidate || !candidate.routable || placed[id]) return
+    head.push(candidate)
+    placed[id] = true
+  })
+  return head.concat(
+    auto.filter(function (candidate) {
+      return !placed[candidate.offerId]
+    }),
+  )
+}
+
 function decisionPanel(decision, ctx) {
   var panelKey = 'decision:' + decision.modelKey
   var isCollapsed = Boolean(ctx.collapse[panelKey])
-  var candidates = decisionCandidatesForPanel(decision, ctx.modeKey)
+  // 时段按这一条决策自己的口径（decision.slot），轻量 state 才退回此刻的峰谷状态：
+  // 后端已经按它算好了 sortValueOff / priceOff，这里只负责跟着显示，别再自己猜一遍
+  var rowCtx = Object.assign({}, ctx, {
+    slotAware: decisionSlotOf(decision, ctx.peakState) === 'offpeak',
+  })
+  var candidates = decisionCandidatesForPanel(decision, rowCtx)
   var rows = candidates.map(function (candidate, index) {
-    return decisionRow(candidate, index, decision, ctx, index > 0 ? candidates[index - 1] : null)
+    return decisionRow(candidate, index, decision, rowCtx, index > 0 ? candidates[index - 1] : null)
   })
   return h(
     'div',
@@ -923,6 +1100,26 @@ function DecisionView(props) {
 
   // 「按对话长度看」：只是换个角度看，不改排序、不改准入（模块级初值让切页签后保持）
   var bucketPair = React.useState(decisionSpeedBucket)
+  var peakState = (state.peak && state.peak.state) || null
+  var peakClock = (state.peak && state.peak.clock) || ''
+  // 时段口径：每条决策自己带 decision.slot（后端按它算好了谷价那一套），
+  // 缺省才退回此刻的峰谷状态。谷段 = 挂谷价的站按谷价参与比较。
+  var slotAware = visible.some(function (decision) {
+    return decisionSlotOf(decision, peakState) === 'offpeak'
+  })
+  // 排序口径的唯一来源是服务端 settings.costBasis——网关选站读的就是它，
+  // 页面只是跟着显示，不再自己存一份。轻量 state 没带 settings 时才退回模块级缓存。
+  var serverBasisRaw = String(settings.costBasis || '').toLowerCase()
+  var serverBasis = serverBasisRaw === 'measured' || serverBasisRaw === 'conservative' ? serverBasisRaw : ''
+  var basisPair = React.useState('')
+  // 本地先行值：PATCH 在路上的几百毫秒里先按新口径重排，state 一回来就以服务端为准
+  var basisPending = basisPair[0]
+  var setBasisPending = basisPair[1]
+  var basisSavingPair = React.useState(false)
+  var basisSaving = basisSavingPair[0]
+  var setBasisSaving = basisSavingPair[1]
+  var basis = basisPending || serverBasis || decisionPanelBasis
+  var measured = basis === 'measured'
   var bucketKey = bucketPair[0]
   var setBucketKey = bucketPair[1]
 
@@ -936,6 +1133,51 @@ function DecisionView(props) {
     setMsg({
       kind: 'ok',
       text: '本页已按「' + (meta.label || next) + '」重排（只影响这张表；网页端与网关的选站口径不变）',
+    })
+  }
+
+  /**
+   * 排序口径：保守（不含缓存折扣）↔ 实测（按每条供给自己的命中率折算）。
+   *
+   * 它是服务端设置 settings.costBasis：网关选站读同一个值，所以切完「表格第 1 行」
+   * 和「当前」永远是同一家——不能再出现「第 1 行最便宜，当前却在第 7 行」。
+   * 先本地重排（点下去立刻生效），PATCH 成功再重拉 state 校准。
+   */
+  function toggleBasis() {
+    if (basisSaving) return
+    var next = measured ? 'conservative' : 'measured'
+    setBasisPending(next)
+    setBasisSaving(true)
+    setMsg(null)
+    writeOp('PATCH', '/api/settings', { costBasis: next }).then(function (res) {
+      setBasisSaving(false)
+      if (!res || !res.ok) {
+        setBasisPending('')
+        var err = res && res.error
+        var text = err && typeof err === 'object' && err.message ? err.message : String(err || '未知错误')
+        setMsg({ kind: 'err', text: '切换排序口径失败：' + text })
+        return
+      }
+      decisionPanelBasis = next
+      setMsg({
+        kind: 'ok',
+        text:
+          next === 'measured'
+            ? '已切到实测口径：表格和网关都按「你实际大概会付多少」排'
+            : '已切回保守口径：表格和网关都按名义单价排（不赌缓存命中）',
+      })
+      if (api.reload) {
+        Promise.resolve(api.reload()).then(
+          function () {
+            setBasisPending('')
+          },
+          function () {
+            setBasisPending('')
+          },
+        )
+      } else {
+        setBasisPending('')
+      }
     })
   }
 
@@ -1020,10 +1262,15 @@ function DecisionView(props) {
         settings: settings, collapse: collapse, toggle: toggle, freeMap: freeMap, offers: offers, busy: busy,
         move: moveCandidate, reset: saveOrder, pin: pinTop, bucketKey: bucketKey,
         modeKey: decisionMode, modeLabel: modeMeta.label,
-        modeDiff: decisionMode !== daemonMode, daemonModeLabel: daemonModeMeta.label,
+        slotAware: slotAware, peakClock: peakClock, peakState: peakState,
+        basis: basis, measured: measured,
+        // 手动顺序的权威副本（置顶/↑↓ 落库的那份）：页面必须认它，否则「点了置顶却不在最上面，
+        // 但网关确实在调它」。后端也在同一份数据上选站。
+        manualOrder: (state && state.manualOrder) || {},
+        modeDiff: decisionMode !== daemonMode, daemonModeKey: daemonMode, daemonModeLabel: daemonModeMeta.label,
       }
     },
-    [settings, collapse, toggle, freeMap, offers, busy, bucketKey, decisionMode, modeMeta.label, daemonMode, daemonModeMeta.label],
+    [settings, collapse, toggle, freeMap, offers, busy, bucketKey, decisionMode, modeMeta.label, daemonMode, daemonModeMeta.label, slotAware, peakClock, peakState, basis, measured, state],
   )
 
   var panels = React.useMemo(
@@ -1164,6 +1411,33 @@ function DecisionView(props) {
           },
         }),
         h('span', { className: 'hint', style: { margin: 0 } }, visible.length + ' / ' + decisions.length + ' 个模型'),
+        h(
+          'button',
+          {
+            type: 'button',
+            className: 'with-icon',
+            'aria-pressed': measured,
+            disabled: basisSaving,
+            // 它现在是服务端设置（settings.costBasis），网关选站读同一个值
+            title: '切换排序口径：表格怎么排，网关就按同一口径选站——第 1 行永远是它下一次会调的那条',
+            onClick: toggleBasis,
+          },
+          Icon('swap', { size: 14 }),
+          '排序口径：' + (measured ? '实测' : '保守'),
+        ),
+        state.peak
+          ? h(
+              'span',
+              {
+                className: 'phase-pill ' + (peakState === 'offpeak' ? 'is-off' : 'is-peak'),
+                title:
+                  '峰段：工作日 09-12、14-18；其余时段与周末按谷价' +
+                  (peakState === 'offpeak' ? '\n谷段：分时段计价的站按谷价参与比较和选站' : ''),
+              },
+              h('span', { className: 'phase-dot' }),
+              '当前 ' + peakClock + ' 处于' + (peakState === 'peak' ? '峰段' : '谷段'),
+            )
+          : null,
       ),
     ),
     loadError
@@ -1204,6 +1478,25 @@ function DecisionView(props) {
         '。用「置顶」或 ↑↓ 手动调整「可用」那几条的先后——不可信的站不会因为你拖它而排到前面，排序偏好也改不了准入。',
     ),
     h('p', { className: 'hint' }, '第一行是「置顶」：固定当前排头并进入手动顺序，再点一次回到自动；其余行用 ↑↓ 上下挪。'),
+    h(
+      'p',
+      { className: 'hint' },
+      '右上角的「排序口径」写的是服务端设置（settings.costBasis）：保守 = 不看缓存折扣，按名义单价排；实测 = 套上各站自己的缓存命中率。表格怎么排，网关就按同一口径选站——第 1 行永远是它下一次会调的那条。',
+    ),
+    measured
+      ? h(
+          'p',
+          { className: 'hint' },
+          '实测口径：按每条供给自己的缓存命中率折算，主数字是「你实际大概会付多少」。表格和网关都按这个口径选站——第 1 行就是它下一次会调的那条。',
+        )
+      : null,
+    slotAware
+      ? h(
+          'p',
+          { className: 'hint' },
+          '谷段：排序键用谷价（分时段计价的站半价），价格列显示谷价、副行写峰价。网关选站也走同一口径，所以表格第 1 行就是它下一次会调的那条。',
+        )
+      : null,
     h(
       'p',
       { className: 'hint' },

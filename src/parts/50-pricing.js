@@ -148,16 +148,68 @@ function pricingUnitBadge(row) {
   )
 }
 
-/** 综合成本列：按次行显示 /次，按 token 行显示 /百万 token，并带空闲价副行。 */
-function pricingCostCell(row, settings) {
+/** 综合成本列：按次行显示 /次，按 token 行显示 /百万 token，并带另一档价的副行。 */
+function pricingExpectedPeak(row) {
+  // 综合成本一律用「期望口径」（按真实 token 结构折算，不是 25/75），
+  // 和榜单、决策页同一套数，否则同一行里入/出价与加权对不上。
+  var v = row.blendedCnyPerMtokExpected
+  return v === undefined || v === null ? row.blendedCnyPerMtok : v
+}
+
+function pricingExpectedOff(row) {
+  var v = row.offPeakBlendedCnyPerMtokExpected
+  return v === undefined || v === null ? row.offPeakBlendedCnyPerMtok : v
+}
+
+function pricingCostCell(row, settings, peakState, slotAware) {
   // 按次行不参与比价口径，与网页版一致显示「—」（价格仍可在上面「输入价」列看到）
   if (row.perCall) return '—'
-  var head = pricingPriceText(row.blendedCnyPerMtok, settings)
-  var offPeak =
-    row.hasOffPeak && row.offPeakBlendedCnyPerMtok !== null && row.offPeakBlendedCnyPerMtok !== undefined
-      ? h('div', { className: 'sub' }, '空闲 ', pricingPriceText(row.offPeakBlendedCnyPerMtok, settings))
+  var offPeak = pricingExpectedOff(row)
+  var showOff = row.hasOffPeak && offPeak !== null && offPeak !== undefined
+  // 主数字 = 此刻真实单价：峰段显示峰价（谷价退副行当参考），
+  // 谷段且这行挂谷价时主数字换成谷价、峰价退副行——排序和数字永远同口径。
+  var useOff = Boolean(slotAware) && showOff
+  var main = useOff ? offPeak : pricingExpectedPeak(row)
+  var other = useOff ? pricingExpectedPeak(row) : offPeak
+  var tag = peakState === 'peak' ? '现在峰段' : peakState === 'offpeak' ? '现在谷段' : ''
+  var sub =
+    showOff && other !== null && other !== undefined
+      ? h(
+          'div',
+          { className: 'sub' },
+          (useOff ? '峰 ' : '谷 ') + pricingPriceText(other, settings) + (!useOff && tag ? ' · ' + tag : ''),
+        )
       : null
-  return h('div', null, head, offPeak)
+  return h('div', null, pricingPriceText(main, settings), sub)
+}
+
+/** 实测成本列：这条供给自己的命中率 + 真实输入占比折算缓存，摊开和「标价折算」并排看。 */
+function pricingMeasuredCell(row, settings, slotAware) {
+  if (row.perCall) return '—'
+  var v =
+    slotAware && row.measuredOffPeakCnyPerMtok !== null && row.measuredOffPeakCnyPerMtok !== undefined
+      ? row.measuredOffPeakCnyPerMtok
+      : row.measuredCnyPerMtok
+  if (v === null || v === undefined) return '—'
+  var sub =
+    typeof row.cacheHitRate === 'number'
+      ? h(
+          'div',
+          {
+            className: 'sub',
+            title:
+              row.cacheHitSource === 'prior'
+                ? '这条供给还没有缓存样本，按全局先验收敛值折算——不是实测，别当准数'
+                : row.cacheHitSource === 'probe'
+                  ? '命中率来自探针样本，样本还不多'
+                  : '命中率来自这条供给的逐单记账',
+          },
+          Math.round(row.cacheHitRate * 100) +
+            '% ' +
+            (row.cacheHitSource === 'prior' ? '先验' : row.cacheHitSource === 'probe' ? '探针' : '实测'),
+        )
+      : null
+  return h('div', null, pricingPriceText(v, settings), sub)
 }
 
 /** 与网页版 cacheHitTitle() 同口径：原始命中率 / 有效样本 / 剔除冷启动 / 收缩说明。 */
@@ -197,9 +249,29 @@ function pricingRowElement(row, ctx) {
       )
     : h('span', { style: { color: 'var(--faint)' }, title: '该行的 Key 没有分组' }, '默认')
 
+  // 开了时段价排序时，「最便宜 / 价差」按同一口径重算（不可信的不参评「最便宜」）
+  var slot = ctx.slot
+  var isCheapest = row.isCheapest
+  var deltaPct = row.deltaPct
+  if (slot && slot.basisOf) {
+    var basis = slot.basisOf(row)
+    isCheapest =
+      row.trusted !== false && basis !== null && slot.minBasis !== null && Math.abs(basis - slot.minBasis) < 1e-9
+    // 价差照常算：不可信的供给也要有数字，否则那行看起来像「没有价格」。
+    // 可信度是另一件事，行内已经用「可疑」徽章标出来，别拿空白代替数据。
+    deltaPct =
+      basis === null || slot.minBasis === null || !(slot.minBasis > 0)
+        ? null
+        : Math.round((basis / slot.minBasis - 1) * 100)
+  }
+  // 倍率列：优先用后端算好的实际折扣 ratioIn（单价 ÷ 基准价），
+  // 没有才退回站点账面值 ratio——别让这一列变成一片「—」。
+  var shownRatio = Number.isFinite(row.ratioIn) && row.ratioIn > 0 ? row.ratioIn : row.ratio
+  var shownRatioText = shownRatio === null || shownRatio === undefined ? '—' : String(Math.round(Number(shownRatio) * 1e4) / 1e4)
+
   return h(
     'tr',
-    { key: row.offerId, className: row.isCheapest ? 'cheapest' : undefined },
+    { key: row.offerId, className: isCheapest ? 'cheapest' : undefined },
     h('td', null, ctx.nameMap[row.providerId] || '未知站'),
     h('td', { className: 'mono' }, row.upstreamName, pricingBadges(row, score, settings)),
     h('td', { className: 'num sub-cell' }, cacheCell),
@@ -227,22 +299,55 @@ function pricingRowElement(row, ctx) {
     ),
     // 已定价的供给在本页只读：价格由 core/pricing.js 算好（倍率行 = 基准价 × 倍率，
     // 手填行 = 站点申报单价），要改去「站点」页。与网页版一致。
-    h('td', { className: 'num', title: '价格由「站点」页的配置算出，比价页只读' }, row.perCall ? '—' : pricingPriceText(row.inCnyPerMtok, settings)),
-    h('td', { className: 'num', title: row.perCall ? '按次计费不区分输入/输出' : '价格由「站点」页的配置算出，比价页只读' }, row.perCall ? '—' : pricingPriceText(row.outCnyPerMtok, settings)),
+    h('td', { className: 'num', title: '价格由「站点」页的配置算出，比价页只读' }, row.perCall ? '—' : pricingPriceText(ctx.slot && ctx.slot.aware && row.hasOffPeak && row.offPeakInCnyPerMtok != null ? row.offPeakInCnyPerMtok : row.inCnyPerMtok, settings)),
+    h('td', { className: 'num', title: row.perCall ? '按次计费不区分输入/输出' : '价格由「站点」页的配置算出，比价页只读' }, row.perCall ? '—' : pricingPriceText(ctx.slot && ctx.slot.aware && row.hasOffPeak && row.offPeakOutCnyPerMtok != null ? row.offPeakOutCnyPerMtok : row.outCnyPerMtok, settings)),
     h(
       'td',
-      { className: 'num', title: '倍率来自站点/分组配置，比价页只读；要改请到「站点」页' },
-      row.ratio === null || row.ratio === undefined ? '—' : String(row.ratio),
+      { className: 'num', title: '倍率 = 单价 ÷ 基准价（后端算好的实际折扣），比价页只读；要改请到「站点」页' },
+      h('div', null, shownRatioText),
+      // 峰谷口径：同步时按「站点原价 vs 基准价两档」自动识别，这里只展示。
+      // 标价是谷价的站（INAI 1/4）会显示「×2 · 按谷价挂」，等效倍率已按峰价算过。
+      Number(row.peakFactor) > 1
+        ? h(
+            'div',
+            {
+              className: 'sub',
+              title: '站点把谷价当基准价挂出来，同步时按基准价的峰/谷折算：真实倍率 = ' + shownRatioText + ' × ' + String(row.peakFactor),
+            },
+            '×' + String(row.peakFactor) + ' · 按谷价挂',
+          )
+        : null,
+      // 判不了的只做标记：修正入口统一放到「同步后的待补价卡」里，行内不再挂按钮。
+      row.peakBasisDeclared === 'auto' &&
+      (row.peakBasisEvidence === 'unknown' || row.peakBasisEvidence === 'custom-base')
+        ? h(
+            'div',
+            {
+              className: 'sub',
+              title: '这条供给的峰谷口径判断不了：同步结果里会提示补基准价或站点倍率，补完自动重判',
+            },
+            '口径：待补',
+          )
+        : null,
     ),
-    h('td', { className: 'num' }, pricingCostCell(row, settings)),
+    h('td', { className: 'num' }, pricingCostCell(row, settings, ctx.peakState, slot && slot.aware)),
+    h('td', { className: 'num' }, pricingMeasuredCell(row, settings, slot && slot.aware)),
     h(
       'td',
       { className: 'num' },
-      row.isCheapest
+      isCheapest
         ? h(Badge, { tone: 'ok' }, '最便宜')
-        : row.deltaPct === null || row.deltaPct === undefined
+        : deltaPct === null || deltaPct === undefined
           ? '—'
-          : '+' + row.deltaPct + '%',
+          : (deltaPct > 0 ? '+' : '') + deltaPct + '%',
+      // 不可信的供给不参与「最便宜」，价差也仅供参考：明写一行，别让人以为它只是贵
+      row.trusted === false
+        ? h(
+            'div',
+            { className: 'sub', title: '这条供给被判为不可信（探针可用率不达标），价差仅供参考，不影响它自己的标价' },
+            '不可信',
+          )
+        : null,
     ),
   )
 }
@@ -250,8 +355,32 @@ function pricingRowElement(row, ctx) {
 function pricingGroupPanel(group, ctx) {
   var panelKey = 'pricing:' + group.modelKey
   var isCollapsed = Boolean(ctx.collapse[panelKey])
-  var rows = (group.rows || []).map(function (row) {
-    return pricingRowElement(row, ctx)
+  // 排序口径：一律按此刻真实单价。峰段=峰价；谷段时挂谷价的站按谷价，
+  // 不可信的供给永远排后面（别让「便宜但可用性 11%」的站顶到第一行）。
+  var peakState = ctx.peakState
+  var aware = peakState === 'offpeak'
+  var basisOf = function (row) {
+    return peakState === 'offpeak' && row.hasOffPeak && pricingExpectedOff(row) !== null
+      ? pricingExpectedOff(row)
+      : pricingExpectedPeak(row)
+  }
+  var ordered = (group.rows || []).slice().sort(function (a, b) {
+    var rank = (a.trusted === false ? 1 : 0) - (b.trusted === false ? 1 : 0)
+    if (rank) return rank
+    var x = basisOf(a)
+    var y = basisOf(b)
+    return (x === null ? Infinity : x) - (y === null ? Infinity : y)
+  })
+  var minBasis = ordered.reduce(function (min, row) {
+    if (row.trusted === false) return min
+    var v = basisOf(row)
+    return v !== null && (min === null || v < min) ? v : min
+  }, null)
+  var rowCtx = Object.assign({}, ctx, {
+    slot: { aware: aware, basisOf: basisOf, minBasis: minBasis },
+  })
+  var rows = ordered.map(function (row) {
+    return pricingRowElement(row, rowCtx)
   })
   return h(
     'div',
@@ -303,7 +432,13 @@ function pricingGroupPanel(group, ctx) {
                 'th',
                 { className: 'num' },
                 '综合成本',
-                h('div', { className: 'sub' }, pricingSym(ctx.settings) + '/M'),
+                h('div', { className: 'sub' }, '标价折算 ' + pricingSym(ctx.settings) + '/M'),
+              ),
+              h(
+                'th',
+                { className: 'num' },
+                '实测成本',
+                h('div', { className: 'sub' }, pricingSym(ctx.settings) + '/M · 含缓存'),
               ),
               h('th', { className: 'num' }, '价差'),
             ),
@@ -601,7 +736,14 @@ function PricesView(props) {
   var dupPair = React.useState(null)
   var dupFor = dupPair[0]
   var setDupFor = dupPair[1]
+  // 比价页排序口径：一律按此刻真实单价（峰段=峰价；谷段时挂谷价的站按谷价）。
+  // 不再提供开关——按峰价排、按谷价付本身自相矛盾。
 
+  /**
+   * 「口径」按钮：自动 → 不分峰谷 → 标价=峰价 → 标价=谷价 循环。
+   * 只写 offer.peakBasis（告诉 daemon「这条标价是峰价还是谷价」），价格本身仍来自站点配置；
+   * 改完立刻重算，因为 resolveOfferPrice 每次现算。
+   */
   var visibleGroups = React.useMemo(
     function () {
       var text = String(search || '').trim().toLowerCase()
@@ -615,9 +757,9 @@ function PricesView(props) {
 
   var ctx = React.useMemo(
     function () {
-      return { settings: settings, scores: scores, nameMap: nameMap, freeMap: freeMap, offers: offers, collapse: collapse, toggle: toggle, benchmarks: benchmarks, busy: busy, setBusy: setBusy, setMsg: setMsg, reload: props.onReload, dupFor: dupFor, setDupFor: setDupFor }
+      return { settings: settings, scores: scores, nameMap: nameMap, freeMap: freeMap, offers: offers, collapse: collapse, toggle: toggle, benchmarks: benchmarks, busy: busy, setBusy: setBusy, setMsg: setMsg, reload: props.onReload, dupFor: dupFor, setDupFor: setDupFor, peakState: (state.peak && state.peak.state) || null, peakClock: (state.peak && state.peak.clock) || '', peakNote: (state.peak && state.peak.note) || '' }
     },
-    [settings, scores, nameMap, freeMap, offers, collapse, toggle, benchmarks, busy, dupFor],
+    [settings, scores, nameMap, freeMap, offers, collapse, toggle, benchmarks, busy, dupFor, state.peak],
   )
 
   var panels = React.useMemo(
@@ -672,6 +814,17 @@ function PricesView(props) {
       Icon('eye-off', { size: 14 }),
       '忽略模型' + (ignoredCount ? ' ' + ignoredCount : ''),
     ),
+    state.peak
+      ? h(
+          'span',
+          {
+            className: 'phase-pill ' + (state.peak.state === 'offpeak' ? 'is-off' : 'is-peak'),
+            title: state.peak.note + '（谷段时挂谷价的站按谷价算）',
+          },
+          h('span', { className: 'phase-dot' }),
+          '当前 ' + (state.peak.clock || '') + ' 处于' + (state.peak.state === 'peak' ? '峰段' : '谷段'),
+        )
+      : null,
   )
 
   var hints = h(
@@ -682,8 +835,15 @@ function PricesView(props) {
       { className: 'hint' },
       '已定价的供给是只读的：输入/输出价 = 基准价 × 倍率（手填价的行显示站点申报的单价），倍率固定不可改，币种跟随顶栏开关。「' +
         pricingSym(settings) +
-        '/百万 token」是综合成本，人民币标价的站按「基准价」页里的汇率折算比较。要改价去「站点」页，还没定价的在下面的表格里填。',
+        '/百万 token」是标价折算；右边一列「实测成本」再按这条供给的缓存命中率折算，两者差多少就是缓存省下来的。人民币标价的站按「基准价」页里的汇率折算比较。要改价去「站点」页，还没定价的在下面的表格里填。',
     ),
+    state.peak
+      ? h(
+          'p',
+          { className: 'hint' },
+          '峰谷：' + state.peak.note + '（当前 ' + (state.peak.clock || '') + ' 处于' + (state.peak.state === 'peak' ? '峰段' : '谷段') + '）。一律按此刻真实单价排序：峰段显示峰价（谷价作副行参考）；谷段时挂谷价的站按谷价参与比较、峰价退到副行，没挂谷价的站仍是峰价。基准价里填了谷价的模型才会出现两行价。',
+        )
+      : null,
     ignoredCount
       ? h(
           'p',
@@ -1005,4 +1165,3 @@ function IgnoredModelsModal(props) {
     ),
   )
 }
-

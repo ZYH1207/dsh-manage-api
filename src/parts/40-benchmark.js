@@ -603,7 +603,7 @@
               onBlur: benchCommit(key, 'out', true),
             }),
             entry.out === null || entry.out === undefined
-              ? h('div', { className: 'sub', style: { color: 'var(--warn)' }, title: '缺输出价，综合成本会偏低' }, '缺输出价')
+              ? h('div', { className: 'sub', style: { color: 'var(--warn)' }, title: '缺输出价，折算成本会偏低' }, '缺输出价')
               : null),
           h('td', { className: 'num', style: { whiteSpace: 'nowrap' } },
             h('input', {
