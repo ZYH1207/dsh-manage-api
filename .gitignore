@@ -10,3 +10,8 @@ tmp-smoke-*.cjs
 # 工作区本地记忆/缓存（不属于仓库内容）
 .workbuddy/
 *~RF*.TMP
+
+# 网关/监控接口快照（含真实 Key 与账单数据，只做本地调试，不进仓库）
+/st.json
+/mon.json
+/mon2.json
